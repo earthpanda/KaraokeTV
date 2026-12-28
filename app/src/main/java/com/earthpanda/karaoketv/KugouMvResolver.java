@@ -23,7 +23,7 @@ import java.util.TreeMap;
  * 在线 MV 解析：按歌曲的 album_audio_id（或 mvhash 回退）查询 MV 记录，再解析可流的视频地址。
  *
  * <p>实现与酷唱参考项目（KugoKTV, commit a670ee5）的 MV 解析路径一致：两个请求都是匿名公共接口，
- * 不带账号、登录态或用户凭据。这里只负责“解析出属于当前歌曲的媒体结果”，播放交给 {@link LocalVideoPlayer}。
+ * 不带账号、登录态或用户凭据。这里只负责提供候选媒体结果，歌曲版本仍需核对。
  *
  * <p>返回的结果只包含公开的媒体信息与临时播放地址；地址不写入日志、文档或交接材料。
  * 诊断信息写入调用方传入的 trace（只有状态码、长度和步骤，不含地址、签名或凭据）。
@@ -72,13 +72,13 @@ final class KugouMvResolver {
         String targetHash="";
         String qualityLabel="";
         String versionLabel="";
-        String mvTitle=song.title;
+        String mvTitle="";
         long mvDurationMs=0;
 
         if(albumAudioId.matches("\\d{1,20}") && !"0".equals(albumAudioId)) {
             JSONObject record=queryMvRecord(albumAudioId,song.title,trace);
             if(record!=null) {
-                mvTitle=record.optString("mv_name",song.title);
+                mvTitle=record.optString("mv_name","");
                 for(String[] option:QUALITY_PREFERENCE) {
                     JSONObject box=record.optJSONObject(option[0]);
                     if(box==null) continue;

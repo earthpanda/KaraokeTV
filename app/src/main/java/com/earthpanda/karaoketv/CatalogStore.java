@@ -53,14 +53,16 @@ final class CatalogStore {
                 + "source TEXT NOT NULL, source_id TEXT NOT NULL, "
                 + "version TEXT NOT NULL DEFAULT '', duration_ms INTEGER NOT NULL DEFAULT 0, "
                 + "video_kind TEXT NOT NULL DEFAULT 'NONE', video_status TEXT NOT NULL DEFAULT 'PENDING', "
-                + "video_ref TEXT NOT NULL DEFAULT '', video_label TEXT NOT NULL DEFAULT '', "
+                + "video_ref TEXT NOT NULL DEFAULT '', video_label TEXT NOT NULL DEFAULT '', video_candidate_title TEXT NOT NULL DEFAULT '', "
                 + "video_duration_ms INTEGER NOT NULL DEFAULT 0, video_fail_reason TEXT NOT NULL DEFAULT 'NONE', "
                 + "video_fail_detail TEXT NOT NULL DEFAULT '', video_resolved_at INTEGER NOT NULL DEFAULT 0, "
                 + "lyrics_kind TEXT NOT NULL DEFAULT 'UNVERIFIED', lyrics_status TEXT NOT NULL DEFAULT 'PENDING', "
-                + "lyrics_note TEXT NOT NULL DEFAULT '', vocal_kind TEXT NOT NULL DEFAULT 'UNKNOWN', "
+                + "lyrics_note TEXT NOT NULL DEFAULT '', lyrics_ref TEXT NOT NULL DEFAULT '', vocal_kind TEXT NOT NULL DEFAULT 'UNKNOWN', "
                 + "vocal_status TEXT NOT NULL DEFAULT 'PENDING', audio_track_count INTEGER NOT NULL DEFAULT 0, "
                 + "vocal_note TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, "
                 + "PRIMARY KEY(source, source_id))");
+        if(!hasColumn(db,"media","lyrics_ref")) db.execSQL("ALTER TABLE media ADD COLUMN lyrics_ref TEXT NOT NULL DEFAULT ''");
+        if(!hasColumn(db,"media","video_candidate_title")) db.execSQL("ALTER TABLE media ADD COLUMN video_candidate_title TEXT NOT NULL DEFAULT ''");
     }
 
     void saveKugou(List<Song> songs) {
@@ -113,9 +115,11 @@ final class CatalogStore {
         if(!database.isFile()) return media;
         try(SQLiteDatabase db=SQLiteDatabase.openDatabase(database.getAbsolutePath(),null,SQLiteDatabase.OPEN_READONLY|SQLiteDatabase.NO_LOCALIZED_COLLATORS)) {
             if(!tableExists(db,"media")) return media;
+            String lyricsRefColumn=hasColumn(db,"media","lyrics_ref")?"lyrics_ref":"''";
+            String candidateTitleColumn=hasColumn(db,"media","video_candidate_title")?"video_candidate_title":"''";
             try(Cursor c=db.rawQuery("SELECT version,duration_ms,video_kind,video_status,video_ref,video_label,video_duration_ms,"
                     +"video_fail_reason,video_fail_detail,video_resolved_at,lyrics_kind,lyrics_status,lyrics_note,"
-                    +"vocal_kind,vocal_status,audio_track_count,vocal_note,updated_at FROM media WHERE source=? AND source_id=?",
+                    +"vocal_kind,vocal_status,audio_track_count,vocal_note,updated_at,"+lyricsRefColumn+","+candidateTitleColumn+" FROM media WHERE source=? AND source_id=?",
                     new String[]{song.source,song.sourceId})) {
                 if(!c.moveToNext()) return media;
                 media.version=c.getString(0);
@@ -136,6 +140,9 @@ final class CatalogStore {
                 media.audioTrackCount=c.getInt(15);
                 media.vocalNote=c.getString(16);
                 media.updatedAtMs=c.getLong(17);
+                media.lyricsRef=c.getString(18);
+                media.videoCandidateTitle=c.getString(19);
+                if(!media.lyricsRef.isEmpty()) media.lyricsStatus=SongMedia.Status.PENDING;
             }
         } catch(Exception ignored) {
             // 读取失败时保持“待确认”，不据此判定资源不可用。
@@ -153,15 +160,18 @@ final class CatalogStore {
             v.put("version",m.version); v.put("duration_ms",m.durationMs);
             v.put("video_kind",m.videoKind.name()); v.put("video_status",m.videoStatus.name());
             v.put("video_ref",m.videoRef); v.put("video_label",m.videoLabel);
+            v.put("video_candidate_title",m.videoCandidateTitle);
             v.put("video_duration_ms",m.videoDurationMs);
             v.put("video_fail_reason",m.videoFailReason.name()); v.put("video_fail_detail",m.videoFailDetail);
             v.put("video_resolved_at",m.videoResolvedAtMs);
             v.put("lyrics_kind",m.lyricsKind.name()); v.put("lyrics_status",m.lyricsStatus.name()); v.put("lyrics_note",m.lyricsNote);
+            v.put("lyrics_ref",m.lyricsRef);
             v.put("vocal_kind",m.vocalKind.name()); v.put("vocal_status",m.vocalStatus.name());
             v.put("audio_track_count",m.audioTrackCount); v.put("vocal_note",m.vocalNote);
             v.put("updated_at",m.updatedAtMs==0?System.currentTimeMillis():m.updatedAtMs);
-            db.insertWithOnConflict("media",null,v,SQLiteDatabase.CONFLICT_REPLACE);
-        } catch(Exception ignored) { }
+            if(db.insertWithOnConflict("media",null,v,SQLiteDatabase.CONFLICT_REPLACE)==-1)
+                throw new IllegalStateException("Media insert failed");
+        } catch(Exception error) { throw new IllegalStateException("Unable to save media state", error); }
     }
 
     void deleteMedia(Song song) {

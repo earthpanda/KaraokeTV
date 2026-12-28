@@ -1,0 +1,117 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.ai.media",
+    "module": "playback-android",
+    "version": "0.1.3",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.13"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.7.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.10"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "playback-android-0.1.3.aar",
+          "url": "playback-android-0.1.3.aar",
+          "size": 32880074,
+          "sha512": "ffbe66f89645c63f6903a79db729ee6b34fca169b048032f02ba3c9c082a3ad20686257b8f92f3b990db188228f832e8dc9e1f15df99a45ddfeea8e316c7b3b7",
+          "sha256": "6bd6a86cfa14409a22a5bd8c0caf9192edcc911377842e2cd9209f14d0ec3bee",
+          "sha1": "b6a3981fe6844395d797a0c06e4c263abbba3a9d",
+          "md5": "4cc5157297311afa8da2de7e847c6bb4"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-android",
+          "version": {
+            "requires": "1.7.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.7.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.10"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "playback-android-0.1.3.aar",
+          "url": "playback-android-0.1.3.aar",
+          "size": 32880074,
+          "sha512": "ffbe66f89645c63f6903a79db729ee6b34fca169b048032f02ba3c9c082a3ad20686257b8f92f3b990db188228f832e8dc9e1f15df99a45ddfeea8e316c7b3b7",
+          "sha256": "6bd6a86cfa14409a22a5bd8c0caf9192edcc911377842e2cd9209f14d0ec3bee",
+          "sha1": "b6a3981fe6844395d797a0c06e4c263abbba3a9d",
+          "md5": "4cc5157297311afa8da2de7e847c6bb4"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseSourcePublication",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "playback-android-0.1.3-sources.jar",
+          "url": "playback-android-0.1.3-sources.jar",
+          "size": 55413,
+          "sha512": "724bd563c230b8a5d716df92960a996ed6278547f49a535b17ee15913f0684b125689ac363c2aa5b700cfc894fe436355e3dd42661bde361d11f2b171e78a4f8",
+          "sha256": "2df501a508039ab7691889aa91a45dc38680004aef15d4bfe22bacfc87a24613",
+          "sha1": "3075dd9dba1da9701792fb24483ed546ae0f17a8",
+          "md5": "590b4366702c2574f430d70ede6144ba"
+        }
+      ]
+    }
+  ]
+}

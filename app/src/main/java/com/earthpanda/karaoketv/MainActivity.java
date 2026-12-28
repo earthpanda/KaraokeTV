@@ -35,6 +35,7 @@ import com.ai.playback.PlaybackPhase;
 
 import java.io.FileNotFoundException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
@@ -59,9 +60,14 @@ public final class MainActivity extends Activity {
     private static final long ONLINE_URL_TTL_MS = 20 * 60 * 1000L;
 
     private final ArrayList<CatalogStore.Song> queue = new ArrayList<>();
+    private final HashSet<String> failedQueueKeys = new HashSet<>();
     private final ConcurrentHashMap<String, SongMedia> mediaCache = new ConcurrentHashMap<>();
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService queueIo = Executors.newSingleThreadExecutor();
+    private final ExecutorService lyricIo = Executors.newSingleThreadExecutor();
     private CatalogStore catalog;
+    private QueueStore queueStore;
+    private boolean queueReady = false;
     private LocalVideoPlayer localPlayer;
     private List<CatalogStore.Song> items = new ArrayList<>();
     private FrameLayout root;
@@ -70,18 +76,25 @@ public final class MainActivity extends Activity {
     private String page = "home", previous = "home", query = "";
     private CatalogStore.Song current;
     private CatalogStore.Song pendingVideoSong, playingSong;
+    private CatalogStore.Song pendingLyricsSong;
     private SongMedia playingMedia;
     private int offset = 0;
     private volatile int queryGeneration = 0;
     /** 媒体解析/播放请求的作废计数：切歌、返回、选择另一首歌或新请求时递增，旧结果据此丢弃。 */
     private int mediaGeneration = 0;
+    private int lyricGeneration = 0;
+    private String lyricSongKey = "";
+    private String lyricIssue = "";
+    private LyricTimeline lyricTimeline;
     /** 正在后台查询在线 MV 的歌曲 key（用于详情页显示“正在查询”）。 */
     private String resolvingSongKey = null;
     /** 播放页状态行文案（来自解析结果、SDK 阶段回调和失败信息）。 */
     private String playbackStatus = "";
     private boolean loading = false, hasNext = false;
+    private boolean keepContentDuringLoad = false;
     private String status = "正在准备曲库";
     private boolean drawer = false;
+    private boolean activityStarted = false;
     private View desiredFocus;
     private EditText searchInput;
     private FrameLayout searchResults;
@@ -89,6 +102,8 @@ public final class MainActivity extends Activity {
     private FrameLayout playerControls, queuePanel;
     private View queueShade, progressFill;
     private TextView progressText, playerTitleView, playerSubtitleView, playerStatusView;
+    private TextView lyricView, detailLyricsView, detailSingableView;
+    private long lastProgressSecond = Long.MIN_VALUE, lastDurationSecond = Long.MIN_VALUE;
     private boolean controlsVisible=true, controlsBeforeQueue=true;
     private final Handler uiHandler=new Handler(Looper.getMainLooper());
     private final Runnable hideControls=() -> {
@@ -99,12 +114,16 @@ public final class MainActivity extends Activity {
             if(!page.equals("player")) return;
             if(progressText!=null && progressFill!=null) {
                 long duration=localPlayer.durationMs(), position=localPlayer.positionMs();
-                progressText.setText(formatTime(position)+"  /  "+formatTime(duration));
-                FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)progressFill.getLayoutParams();
-                lp.width=pt(duration>0?Math.max(1,(int)(1590*Math.min(1d,(double)position/duration))):1);
-                progressFill.setLayoutParams(lp);
+                if (position/1000 != lastProgressSecond || duration/1000 != lastDurationSecond) {
+                    lastProgressSecond=position/1000; lastDurationSecond=duration/1000;
+                    progressText.setText(formatTime(position)+"  /  "+formatTime(duration));
+                    FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)progressFill.getLayoutParams();
+                    lp.width=pt(duration>0?Math.max(1,(int)(1590*Math.min(1d,(double)position/duration))):1);
+                    progressFill.setLayoutParams(lp);
+                }
+                updateLyricLine(position);
             }
-            uiHandler.postDelayed(this,1000);
+            uiHandler.postDelayed(this,250);
         }
     };
 
@@ -118,6 +137,7 @@ public final class MainActivity extends Activity {
         root.setBackgroundColor(BG);
         root.setFocusableInTouchMode(true);
         catalog = new CatalogStore(this);
+        queueStore = new QueueStore(this);
         localPlayer = new LocalVideoPlayer(this, new LocalVideoPlayer.Events() {
             @Override public void onNotice(String message) { toast(message); }
             @Override public void onPhase(PlaybackPhase phase, PlaybackFailure failure) { handlePlayerPhase(phase, failure); }
@@ -126,6 +146,7 @@ public final class MainActivity extends Activity {
         setContentView(root);
         final SharedPreferences legacyPrefs = getPreferences(MODE_PRIVATE);
         io.execute(() -> { try { catalog.migrateLegacyVideos(legacyPrefs); } catch (Exception ignored) { } });
+        restoreQueue();
         root.post(() -> {
             updateScale();
             refreshSongs("nav-home");
@@ -136,25 +157,61 @@ public final class MainActivity extends Activity {
     private void cacheMediaFor(List<CatalogStore.Song> songs) {
         for (CatalogStore.Song song : songs) {
             if (mediaCache.containsKey(song.key())) continue;
-            try { mediaCache.put(song.key(), catalog.loadMedia(song)); } catch (Exception ignored) { }
+            try { mediaCache.putIfAbsent(song.key(), catalog.loadMedia(song)); } catch (Exception ignored) { }
         }
     }
     private SongMedia mediaFor(CatalogStore.Song song) {
         if (song == null) return null;
         SongMedia media = mediaCache.get(song.key());
-        if (media == null) { media = SongMedia.pending(song); mediaCache.put(song.key(), media); }
+        if (media == null) {
+            SongMedia pending = SongMedia.pending(song);
+            SongMedia existing = mediaCache.putIfAbsent(song.key(), pending);
+            media = existing == null ? pending : existing;
+        }
         return media;
     }
     private void persistMedia(SongMedia media) {
         if (media == null) return;
         final SongMedia snapshot = media.copy();
-        io.execute(() -> { try { catalog.saveMedia(snapshot); } catch (Exception ignored) { } });
+        io.execute(() -> {
+            try { catalog.saveMedia(snapshot); }
+            catch (Exception error) { runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) toast("信息保存失败，重新打开后可能需要重新选择文件"); }); }
+        });
+    }
+
+    private void restoreQueue() {
+        queueIo.execute(() -> {
+            try {
+                List<CatalogStore.Song> restored = queueStore.load();
+                cacheMediaFor(restored);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    queue.clear(); queue.addAll(restored); queueReady = true;
+                    if (drawer) redrawQueue("q-first");
+                    else {
+                        View button = root.findViewWithTag("queue");
+                        if (button instanceof TextView) ((TextView) button).setText("☷  已点  " + queue.size());
+                    }
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> { if (!isFinishing()) toast("已点列表读取失败，请重新打开应用"); });
+            }
+        });
+    }
+
+    private void persistQueue() {
+        final List<CatalogStore.Song> snapshot = new ArrayList<>(queue);
+        queueIo.execute(() -> {
+            try { queueStore.save(snapshot); }
+            catch (Exception error) { runOnUiThread(() -> { if (!isFinishing()) toast("已点列表保存失败"); }); }
+        });
     }
 
     private void refreshSongs(String wanted) {
         final int generation=++queryGeneration;
         final String searchQuery=page.equals("search")?query:"";
         final int searchOffset=offset;
+        keepContentDuringLoad="retry".equals(wanted) && !items.isEmpty();
         loading=true; status="正在连接曲库…"; render(wanted);
         io.execute(() -> {
             try {
@@ -240,6 +297,7 @@ public final class MainActivity extends Activity {
     private void render(String wanted) {
         root.removeAllViews(); desiredFocus = null; searchInput=null;searchResults=null;
         playerControls=null; playerTitleView=null; playerSubtitleView=null; playerStatusView=null; progressText=null; progressFill=null;
+        lyricView=null; detailLyricsView=null; detailSingableView=null;
         if ("player".equals(page)) player(wanted); else {
             sidebar(wanted); top(wanted);
             switch (page) {
@@ -304,7 +362,9 @@ public final class MainActivity extends Activity {
             label(root, sub[i], 16, MUTED, false, x+57, 631, 300, 32);
         }
         label(root, status.startsWith("网络不可用")?"已缓存歌曲":"热门歌曲", 25, WHITE, true, 310, 713, 400, 42);
-        label(root, status, 16, MUTED, false, 800, 713, 330, 42);
+        boolean cached=status.startsWith("网络不可用");
+        label(root, cached?"离线缓存":status, 16, MUTED, false, 800, 713, cached?180:330, 42);
+        if(cached && !loading) button(root,"重试","retry",985,710,145,50,0xff51465e,18,()->refreshSongs("retry"),wanted);
         label(root, "发现好歌", 25, WHITE, true, 1175, 713, 400, 42);
         for (int i=0; i<Math.min(4,items.size()); i++) songButton(items.get(i), i, 310, 765+i*66, 820, 59, wanted);
         if(items.isEmpty()) {
@@ -340,7 +400,9 @@ public final class MainActivity extends Activity {
         searchInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
             @Override public void onTextChanged(CharSequence s,int start,int before,int count) {
-                query=s.toString();offset=0;queryGeneration++;
+                query=s.toString();offset=0;hasNext=false;queryGeneration++;
+                loading=true;keepContentDuringLoad=false;status="正在搜索…";
+                if(searchResults!=null) drawSearchResults("");
                 if(pendingSearch!=null)uiHandler.removeCallbacks(pendingSearch);
                 pendingSearch=()->requestSearch("");uiHandler.postDelayed(pendingSearch,300);
             }
@@ -367,18 +429,23 @@ public final class MainActivity extends Activity {
         if(searchResults==null)return;
         searchResults.removeAllViews();
         label(searchResults, "搜索结果", 24, WHITE, true, 25, 20, 400, 55);
-        if (items.isEmpty() || loading) {
+        if (items.isEmpty() || (loading && !keepContentDuringLoad)) {
             label(searchResults, status, 20, MUTED, false, 30, 105, 900, 60);
             if(!loading && status.contains("失败")) button(searchResults,"重试","retry",30,185,150,55,0xff51465e,20,()->requestSearch("retry"),wanted);
         }
-        else label(searchResults, status, 16, MUTED, false, 645, 25, 380, 45);
-        if(!loading) for(int j=0;j<items.size();j++) songButton(searchResults,items.get(j), j, 25, 90+j*76, 1010, 66, wanted);
-        if(offset>0) button(searchResults,"‹ 上一页","prev",25,600,145,60,0xff37343f,19,()->{offset=Math.max(0,offset-6);requestSearch("prev");},wanted);
-        if(hasNext) button(searchResults,"下一页 ›","next",185,600,145,60,0xff37343f,19,()->{offset+=6;requestSearch("next");},wanted);
+        else {
+            boolean cached=status.startsWith("网络不可用");
+            label(searchResults, cached?"离线缓存":status, 16, MUTED, false, 645, 25, cached?200:380, 45);
+            if(cached && !loading) button(searchResults,"重试","retry",855,20,175,55,0xff51465e,18,()->requestSearch("retry"),wanted);
+        }
+        if(!loading || keepContentDuringLoad) for(int j=0;j<items.size();j++) songButton(searchResults,items.get(j), j, 25, 90+j*76, 1010, 66, wanted);
+        if(offset>0) button(searchResults,"‹ 上一页","prev",25,600,145,60,0xff37343f,19,()->{if(!loading){offset=Math.max(0,offset-6);requestSearch("prev");}},wanted);
+        if(hasNext) button(searchResults,"下一页 ›","next",185,600,145,60,0xff37343f,19,()->{if(!loading){offset+=6;requestSearch("next");}},wanted);
     }
     private void requestSearch(String wanted) {
         if(!page.equals("search") || searchResults==null)return;
         final int generation=++queryGeneration;final String searchQuery=query;final int searchOffset=offset;
+        keepContentDuringLoad="retry".equals(wanted) && !items.isEmpty();
         loading=true;status="正在连接曲库…";drawSearchResults("");
         io.execute(()->{
             List<CatalogStore.Song> result;boolean online=true;
@@ -404,9 +471,11 @@ public final class MainActivity extends Activity {
         box(root, 0xff22212a, 18, 310, 245, 1550, 710);
         if(page.equals("rank")) {
             label(root, status, 20, MUTED, false, 340, 265, 1100, 55);
-            if(!loading) for(int i=0;i<items.size();i++) songButton(items.get(i),i,340,330+i*80,1485,68,wanted);
-            if(offset>0) button(root,"‹ 上一页","prev",340,850,160,55,0xff37343f,19,()->{offset=Math.max(0,offset-6);refreshSongs("prev");},wanted);
-            if(hasNext) button(root,"下一页 ›","next",520,850,160,55,0xff37343f,19,()->{offset+=6;refreshSongs("next");},wanted);
+            if(!loading || keepContentDuringLoad) for(int i=0;i<items.size();i++) songButton(items.get(i),i,340,330+i*80,1485,68,wanted);
+            if(!loading && (status.contains("失败") || status.startsWith("网络不可用")))
+                button(root,"重试","retry",1570,265,220,55,0xff51465e,19,()->refreshSongs("retry"),wanted);
+            if(offset>0) button(root,"‹ 上一页","prev",340,850,160,55,0xff37343f,19,()->{if(!loading){offset=Math.max(0,offset-6);refreshSongs("prev");}},wanted);
+            if(hasNext) button(root,"下一页 ›","next",520,850,160,55,0xff37343f,19,()->{if(!loading){offset+=6;refreshSongs("next");}},wanted);
         } else label(root, "暂无可显示的内容", 25, MUTED, false, 340, 265, 1100, 55);
     }
 
@@ -420,6 +489,7 @@ public final class MainActivity extends Activity {
         current = song; previous = page; page = "detail";
         render("add");
         SongMedia media = mediaFor(song);
+        if (!media.lyricsRef.isEmpty()) loadLyrics(song);
         if (media.videoKind == SongMedia.VideoKind.LOCAL_DOCUMENT && media.videoStatus != SongMedia.Status.AVAILABLE) {
             verifyLocalDocument(song, media, mediaGeneration, false);
         } else if (media.videoStatus == SongMedia.Status.PENDING) {
@@ -446,16 +516,19 @@ public final class MainActivity extends Activity {
         add(root, image, 310, 260, 680, 430);
         label(root, song.title, 42, WHITE, true, 1040, 256, 760, 62);
         StringBuilder meta = new StringBuilder(song.singer);
-        if (!media.version.isEmpty()) meta.append("  ·  ").append(media.version);
+        if (media.videoKind == SongMedia.VideoKind.ONLINE_VIDEO && !media.version.isEmpty()) meta.append("  ·  来源标记：").append(media.version);
         if (media.durationMs > 0) meta.append("  ·  ").append(SongMedia.formatDuration(media.durationMs));
         label(root, meta.toString(), 22, MUTED, false, 1040, 320, 760, 38);
-        label(root, "视频：" + (resolving ? "正在查询在线 MV…" : media.videoText()), 19, statusColor(media.videoStatus, resolving), false, 1040, 370, 810, 34);
-        label(root, "歌词：" + media.lyricsText(), 19, statusColor(media.lyricsStatus, false), false, 1040, 404, 810, 34);
+        int videoColor = media.videoStatus == SongMedia.Status.AVAILABLE && !media.videoPlaybackVerified
+                ? MUTED : statusColor(media.videoStatus, resolving);
+        label(root, "视频：" + (resolving ? "正在查询在线 MV…" : media.videoText()), 19, videoColor, false, 1040, 370, 810, 34);
+        detailLyricsView=label(root, "歌词：" + media.lyricsText(), 19, statusColor(media.lyricsStatus, false), false, 1040, 404, 810, 34);
         label(root, "伴奏：" + media.vocalText(), 19, statusColor(media.vocalStatus, false), false, 1040, 438, 810, 34);
-        label(root, media.singableText(), 19, 0xffe7d8ff, false, 1040, 476, 810, 34);
+        detailSingableView=label(root, media.singableText(), 19, 0xffe7d8ff, false, 1040, 476, 810, 34);
         button(root, "＋ 点这首歌", "add", 1040, 534, 220, 62, 0xff78619a, 22, () -> {
+            if (!queueReady) { toast("已点列表正在恢复，请稍后再试"); return; }
             boolean exists=false; for(CatalogStore.Song s:queue) if(s.key().equals(song.key())) exists=true;
-            if (!exists) queue.add(song);
+            if (!exists) { queue.add(song); persistQueue(); }
             render("add"); toast(exists ? "已在已点列表中" : "已加入已点");
         }, wanted);
         button(root, "▶  演唱这首歌", "detail-player", 1275, 534, 260, 62, 0xff37323d, 22,
@@ -471,6 +544,15 @@ public final class MainActivity extends Activity {
                 if (song.key().equals(resolvingSongKey)) return;
                 resolveOnline(song, false);
             }, wanted);
+        }
+        button(root, media.lyricsRef.isEmpty()?"选择同步歌词":"重新选择歌词", "choose-lyrics", 1040, 694, 260, 62,
+                0xff37323d, 20, () -> pickLyrics(song), wanted);
+        if (!media.lyricsRef.isEmpty()) button(root,"解除歌词关联","unlink-lyrics",1315,694,240,62,
+                0xff37323d,20,()->unlinkLyrics(song),wanted);
+        String candidateEvidence=media.candidateEvidence();
+        if (!candidateEvidence.isEmpty()) {
+            TextView evidence=label(root,candidateEvidence,18,MUTED,false,1040,775,810,75);
+            evidence.setSingleLine(false); evidence.setMaxLines(2); evidence.setEllipsize(android.text.TextUtils.TruncateAt.END);
         }
     }
     private void my(String wanted) {
@@ -492,6 +574,7 @@ public final class MainActivity extends Activity {
 
     private void openPlayer() {
         queryGeneration++;page="player";drawer=false;controlsVisible=true;render("pause");
+        if (playingSong != null && !playingSong.key().equals(lyricSongKey)) loadLyrics(playingSong);
     }
     private void playOrShowCurrent() {
         if (current == null) { openPlayer(); return; }
@@ -520,14 +603,26 @@ public final class MainActivity extends Activity {
      * 任何切歌、返回或新请求都会递增 mediaGeneration，使旧歌曲尚未完成的解析结果被丢弃。
      */
     private void playSong(final CatalogStore.Song song) {
+        playSong(song, false, false);
+    }
+    private void playSong(final CatalogStore.Song song, final boolean retryTemporary) {
+        playSong(song, retryTemporary, false);
+    }
+    private void playSong(final CatalogStore.Song song, final boolean retryTemporary, final boolean automatic) {
         if (song == null) return;
+        if (!automatic) failedQueueKeys.clear();
         final int token = ++mediaGeneration;
         resolvingSongKey = null;
         final SongMedia media = mediaFor(song);
+        loadLyrics(song);
         localPlayer.clearSource();           // 先释放旧播放会话与画面
         playingMedia = media;
 
         if (media.videoKind == SongMedia.VideoKind.LOCAL_DOCUMENT) {
+            if (!automatic && media.videoStatus == SongMedia.Status.UNAVAILABLE) {
+                enterPlayer(song, "视频不可用：" + (media.videoFailDetail.isEmpty() ? "文件无法访问，请重新选择" : media.videoFailDetail));
+                return;
+            }
             enterPlayer(song, "正在验证本地视频…");
             verifyLocalDocument(song, media, token, true);
             return;
@@ -545,8 +640,14 @@ public final class MainActivity extends Activity {
             }
             return;
         }
+        if (media.videoStatus == SongMedia.Status.TEMPORARY_FAILURE && retryTemporary) {
+            enterPlayer(song, "正在重试查询视频…");
+            resolveOnlineInternal(song, token, true);
+            return;
+        }
         if (media.videoStatus == SongMedia.Status.UNAVAILABLE || media.videoStatus == SongMedia.Status.TEMPORARY_FAILURE) {
             enterPlayer(song, playFailureStatus(media));
+            if (automatic) advanceAfterFailure(song, token);
             return;
         }
         // 待确认：先向在线来源查询一次，成功则直接开始播放
@@ -582,7 +683,7 @@ public final class MainActivity extends Activity {
                 boolean ok = result != null;
                 if (ok) {
                     String label = buildVideoLabel(result);
-                    media.applyOnline(result.url, label, result.durationMs, result.versionLabel);
+                    media.applyOnline(result.url, label, result.durationMs, result.versionLabel, result.mvTitle);
                 } else {
                     media.applyOnlineFailure(reason, detail);
                 }
@@ -597,6 +698,7 @@ public final class MainActivity extends Activity {
                     } else {
                         playbackStatus = playFailureStatus(media);
                         updatePlayerStatusInPlace();
+                        advanceAfterFailure(song, token);
                     }
                 }
             });
@@ -618,6 +720,7 @@ public final class MainActivity extends Activity {
     private static String buildVideoLabel(KugouMvResolver.Result result) {
         StringBuilder builder = new StringBuilder();
         builder.append(result.versionLabel.isEmpty() ? "MV" : result.versionLabel + " MV");
+        builder.append(" · 版本待确认");
         if (result.qualityLabel != null && !result.qualityLabel.isEmpty()) builder.append(" · ").append(result.qualityLabel);
         if (result.durationMs > 0) builder.append(" · ").append(SongMedia.formatDuration(result.durationMs));
         return builder.toString();
@@ -632,6 +735,7 @@ public final class MainActivity extends Activity {
             if (playIfOk) {
                 playbackStatus = "视频不可用：关联的视频引用无效，请重新选择本地 MV";
                 if (page.equals("player")) updatePlayerStatusInPlace(); else enterPlayer(song, playbackStatus);
+                advanceAfterFailure(song, token);
             } else if (page.equals("detail") && current == song) render("add");
             return;
         }
@@ -657,6 +761,7 @@ public final class MainActivity extends Activity {
                     if (playIfOk) {
                         playbackStatus = "视频不可用：" + detail;
                         if (page.equals("player")) updatePlayerStatusInPlace(); else enterPlayer(song, playbackStatus);
+                        advanceAfterFailure(song, token);
                     } else if (page.equals("detail") && current == song) render("add");
                     return;
                 }
@@ -677,6 +782,106 @@ public final class MainActivity extends Activity {
         return "content".equals(uri.getScheme()) ? uri : null;
     }
 
+    // User-selected timed text; file reading and parsing never block playback or the UI thread.
+    private void pickLyrics(CatalogStore.Song song) {
+        pendingLyricsSong = song;
+        try {
+            Intent select = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            select.addCategory(Intent.CATEGORY_OPENABLE);
+            select.setType("*/*");
+            startActivityForResult(select, 1003);
+        } catch (Exception error) {
+            pendingLyricsSong = null;
+            toast("设备没有可用的文件选择器");
+        }
+    }
+    private void unlinkLyrics(CatalogStore.Song song) {
+        SongMedia media = mediaFor(song);
+        lyricGeneration++;
+        if (song.key().equals(lyricSongKey)) { lyricSongKey=""; lyricTimeline=null; lyricIssue=""; updateLyricLine(0); }
+        media.lyricsRef=""; media.lyricsKind=SongMedia.LyricsKind.UNVERIFIED;
+        media.lyricsStatus=SongMedia.Status.PENDING; media.lyricsNote=""; media.updatedAtMs=System.currentTimeMillis();
+        persistMedia(media);
+        render("choose-lyrics");
+        toast("已解除歌词关联，原文件保留");
+    }
+    private void updateDetailLyrics(CatalogStore.Song song) {
+        if (!page.equals("detail") || current == null || !current.key().equals(song.key())) return;
+        SongMedia media = mediaFor(song);
+        if (detailLyricsView != null) {
+            detailLyricsView.setText("歌词：" + media.lyricsText());
+            detailLyricsView.setTextColor(statusColor(media.lyricsStatus, false));
+        }
+        if (detailSingableView != null) detailSingableView.setText(media.singableText());
+    }
+    private void loadLyrics(final CatalogStore.Song song) {
+        final int generation = ++lyricGeneration;
+        lyricSongKey=""; lyricTimeline=null; lyricIssue=""; updateLyricLine(0);
+        if (song == null) return;
+        final SongMedia media=mediaFor(song);
+        final String reference=media.lyricsRef;
+        if (reference.isEmpty()) return;
+        media.lyricsStatus=SongMedia.Status.PENDING;
+        updateDetailLyrics(song);
+        lyricIo.execute(() -> {
+            LyricTimeline loaded=null;
+            String problem=null;
+            try {
+                Uri uri=documentUri(reference);
+                if (uri==null) throw new IllegalArgumentException("歌词文件引用无效，请重新选择");
+                try (java.io.InputStream input=getContentResolver().openInputStream(uri)) {
+                    if (input==null) throw new FileNotFoundException();
+                    java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();
+                    byte[] buffer=new byte[8192]; int count, total=0;
+                    while ((count=input.read(buffer))!=-1) {
+                        total+=count;
+                        if (total>1_000_000) throw new IllegalArgumentException("歌词文件过大");
+                        bytes.write(buffer,0,count);
+                    }
+                    String content=java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                            .decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString();
+                    loaded=LyricTimeline.parse(content);
+                }
+            } catch (SecurityException | FileNotFoundException error) {
+                problem="歌词文件不存在或没有访问权限，请重新选择";
+            } catch (java.nio.charset.CharacterCodingException error) {
+                problem="歌词文件编码不支持，请选择 UTF-8 文件";
+            } catch (IllegalArgumentException error) {
+                problem=error.getMessage();
+            } catch (Exception error) {
+                problem="歌词文件读取失败，请重新选择";
+            }
+            final LyricTimeline timeline=loaded;
+            final String issue=problem;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || generation!=lyricGeneration) return;
+                SongMedia currentMedia=mediaFor(song);
+                if (!reference.equals(currentMedia.lyricsRef)) return;
+                currentMedia.lyricsKind=SongMedia.LyricsKind.SIDE_SYNC;
+                currentMedia.lyricsStatus=timeline == null ? SongMedia.Status.TEMPORARY_FAILURE : SongMedia.Status.AVAILABLE;
+                currentMedia.lyricsNote=issue==null?"":issue;
+                currentMedia.updatedAtMs=System.currentTimeMillis();
+                lyricSongKey=song.key(); lyricTimeline=timeline;
+                lyricIssue=issue==null?"":issue;
+                persistMedia(currentMedia);
+                updateDetailLyrics(song);
+                updateLyricLine(localPlayer.positionMs());
+            });
+        });
+    }
+    private void updateLyricLine(long positionMs) {
+        if (lyricView==null) return;
+        String line="";
+        if (playingSong!=null && playingSong.key().equals(lyricSongKey)) {
+            if (lyricTimeline!=null) line=lyricTimeline.at(positionMs);
+            else if (!lyricIssue.isEmpty()) line="歌词不可用 · " + lyricIssue;
+        }
+        if (!line.contentEquals(lyricView.getText())) lyricView.setText(line);
+        lyricView.setVisibility(line.isEmpty()?View.GONE:View.VISIBLE);
+    }
+
     private void player(String wanted) {
         if(localPlayer.hasSource()) {
             SurfaceView video=new SurfaceView(this);add(root,video,0,0,1920,1080);localPlayer.attach(video);
@@ -686,6 +891,11 @@ public final class MainActivity extends Activity {
             add(root, image, 0, 0, 1920, 1080);
             image.setOnClickListener(v -> setPlayerControls(true));
         }
+        lyricView=text("", 30, WHITE, true);
+        lyricView.setSingleLine(false); lyricView.setMaxLines(2); lyricView.setGravity(Gravity.CENTER);
+        lyricView.setPadding(pt(20),pt(8),pt(20),pt(8)); lyricView.setBackground(shape(0x99090910,12));
+        lyricView.setVisibility(View.GONE); add(root,lyricView,260,570,1400,100);
+        updateLyricLine(localPlayer.positionMs());
         playerControls=new FrameLayout(this);add(root,playerControls,0,0,1920,1080);
         View scrim=new View(this);
         scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -721,10 +931,14 @@ public final class MainActivity extends Activity {
             },wanted);
         }
         button(playerControls,"选择本地视频","open-video",1051,933,225,62,0x882a2632,19,this::pickVideo,wanted);
+        button(playerControls,"选择同步歌词","open-lyrics",1291,933,225,62,0x882a2632,19,()->{
+            if (playingSong==null) toast("请先选择歌曲，再关联歌词"); else pickLyrics(playingSong);
+        },wanted);
         TextView close=button(playerControls,"‹","back-home",30,30,64,64,0x99201d27,36,()->navigate("home"),wanted);
         close.setGravity(Gravity.CENTER);close.setPadding(0,0,0,0);close.setContentDescription("返回点歌台");
         label(playerControls,"Menu  已点",18,0xffc8c3cf,false,1530,938,220,50);
         playerControls.setVisibility(controlsVisible?View.VISIBLE:View.GONE);
+        lastProgressSecond=Long.MIN_VALUE;lastDurationSecond=Long.MIN_VALUE;
         uiHandler.removeCallbacks(progressTick);uiHandler.post(progressTick);scheduleControlsHide();
     }
     private int playbackStatusColor() {
@@ -750,12 +964,29 @@ public final class MainActivity extends Activity {
         switch (phase) {
             case PREPARING: playbackStatus = "正在准备视频…"; break;
             case BUFFERING: playbackStatus = "缓冲中…"; break;
-            case PLAYING: playbackStatus = "正在播放"; break;
+            case PLAYING:
+                playbackStatus = "正在播放";
+                if (playingMedia != null) playingMedia.videoPlaybackVerified = true;
+                break;
             case PAUSED: playbackStatus = "已暂停"; break;
-            case ENDED: playbackStatus = "播放结束 · 可点“重唱”或“切歌”"; break;
+            case ENDED:
+                playbackStatus = "播放结束 · 可点“重唱”或“切歌”";
+                if (queueReady && playingSong != null && advanceQueue(true)) return;
+                break;
             case FAILED:
                 playbackStatus = "播放失败：" + describePlaybackFailure(failure) + "；点“重唱”重试或选择本地视频";
-                if (playingMedia != null && playingMedia.videoKind == SongMedia.VideoKind.ONLINE_VIDEO) playingMedia.videoResolvedAtMs = 0;
+                if (playingMedia != null) {
+                    playingMedia.videoPlaybackVerified = false;
+                    if (playingMedia.videoKind == SongMedia.VideoKind.ONLINE_VIDEO) {
+                        playingMedia.videoResolvedAtMs = 0;
+                    } else if (playingMedia.videoKind == SongMedia.VideoKind.LOCAL_DOCUMENT) {
+                        SongMedia.FailReason reason = failure != null && failure.getCode() == PlaybackErrorCode.UNSUPPORTED_MEDIA
+                                ? SongMedia.FailReason.UNSUPPORTED_FORMAT : SongMedia.FailReason.MEDIA_PARSE_FAILED;
+                        playingMedia.markLocalFailure(reason, describePlaybackFailure(failure));
+                    }
+                    persistMedia(playingMedia);
+                }
+                advanceAfterFailure(playingSong, mediaGeneration);
                 break;
             default: return;
         }
@@ -792,19 +1023,60 @@ public final class MainActivity extends Activity {
     private void retryOrRestart() {
         if (playingSong != null && (!localPlayer.hasSource() || localPlayer.isFailed())) {
             if (playingMedia != null && playingMedia.videoKind == SongMedia.VideoKind.ONLINE_VIDEO) playingMedia.videoResolvedAtMs = 0;
-            playSong(playingSong);
+            playSong(playingSong, true);
             return;
         }
+        if (localPlayer.isPreparing()) { toast("视频正在准备，请稍后再试"); return; }
         if (!localPlayer.restart()) toast("请先选择歌曲或本地视频");
     }
     private void skipToNext() {
-        if (queue.isEmpty()) { toast("已点列表为空"); return; }
-        int index = -1;
-        for (int i = 0; i < queue.size(); i++) {
-            if (playingSong != null && queue.get(i).key().equals(playingSong.key())) { index = i; break; }
+        if (!queueReady) { toast("已点列表正在恢复，请稍后再试"); return; }
+        if (!advanceQueue(false)) toast("已点列表没有下一首");
+    }
+    /** Keep failed entries for an explicit retry, but do not loop over them automatically. */
+    private void advanceAfterFailure(CatalogStore.Song failed, int token) {
+        if (!activityStarted || !queueReady || failed==null || !page.equals("player") || !failedQueueKeys.add(failed.key())) return;
+        CatalogStore.Song candidate=null;
+        for (CatalogStore.Song item:queue) {
+            if (!failedQueueKeys.contains(item.key())) { candidate=item; break; }
         }
-        if (queue.size() == 1 && index == 0) { toast("已点列表没有下一首"); return; }
-        playSong(queue.get((index + 1) % queue.size()));
+        if (candidate==null) return;
+        final CatalogStore.Song next=candidate;
+        uiHandler.post(() -> {
+            if (!activityStarted || isFinishing() || isDestroyed() || !page.equals("player") || token!=mediaGeneration
+                    || playingSong==null || !playingSong.key().equals(failed.key())) return;
+            boolean stillQueued=false;
+            for (CatalogStore.Song item:queue) if (item.key().equals(next.key())) { stillQueued=true; break; }
+            if (!stillQueued || failedQueueKeys.contains(next.key())) return;
+            toast("当前视频播放失败，正在播放下一首；可在已点列表重试");
+            playSong(next, false, true);
+        });
+    }
+    /** Remove the finished/current entry, then continue with the first remaining request. */
+    private boolean advanceQueue(boolean finished) {
+        if (!finished && playingSong != null && queue.size() == 1
+                && queue.get(0).key().equals(playingSong.key())) return false;
+        if (playingSong != null) {
+            for (int i = 0; i < queue.size(); i++) {
+                if (queue.get(i).key().equals(playingSong.key())) {
+                    queue.remove(i); persistQueue(); break;
+                }
+            }
+        }
+        CatalogStore.Song next=null;
+        for (CatalogStore.Song item:queue) {
+            if (!failedQueueKeys.contains(item.key())) { next=item; break; }
+        }
+        if (next==null) {
+            if (drawer) redrawQueue("q-close");
+            else if (playerControls != null) {
+                View button = playerControls.findViewWithTag("queue");
+                if (button instanceof TextView) ((TextView) button).setText("☷  已点 " + queue.size());
+            }
+            return false;
+        }
+        playSong(next, false, true);
+        return true;
     }
     private static String formatTime(long ms) {
         long seconds=Math.max(0,ms/1000), minutes=seconds/60;
@@ -832,7 +1104,7 @@ public final class MainActivity extends Activity {
         if (linked && media.videoStatus == SongMedia.Status.AVAILABLE) { playSong(song); return; }
         pendingVideoSong = song; pickVideoDocument();
     }
-    private void pickVideo() { pendingVideoSong=null;pickVideoDocument(); }
+    private void pickVideo() { pendingVideoSong=playingSong;pickVideoDocument(); }
     private void pickVideoDocument() {
         try {
             Intent select=new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -842,6 +1114,26 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request,result,data);
+        if (request==1003) {
+            final CatalogStore.Song song=pendingLyricsSong;
+            pendingLyricsSong=null;
+            if (song!=null && result==RESULT_OK && data!=null && data.getData()!=null) {
+                Uri uri=data.getData();
+                boolean persisted=true;
+                try {
+                    int flags=data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION;
+                    getContentResolver().takePersistableUriPermission(uri,flags);
+                } catch (RuntimeException error) { persisted=false; }
+                SongMedia media=mediaFor(song);
+                media.lyricsRef=uri.toString(); media.lyricsKind=SongMedia.LyricsKind.SIDE_SYNC;
+                media.lyricsStatus=SongMedia.Status.PENDING; media.lyricsNote=""; media.updatedAtMs=System.currentTimeMillis();
+                persistMedia(media);
+                if (!persisted) toast("歌词仅在本次选择期间可用，下次需要重新选择");
+                if (page.equals("detail") && current!=null && current.key().equals(song.key())) render("choose-lyrics");
+                loadLyrics(song);
+            }
+            return;
+        }
         if(request!=1002) return;
         final CatalogStore.Song song = pendingVideoSong;
         pendingVideoSong = null;
@@ -869,8 +1161,12 @@ public final class MainActivity extends Activity {
         }
     }
     private void unlinkLocal(CatalogStore.Song song) {
-        mediaCache.put(song.key(), SongMedia.pending(song));
-        io.execute(() -> catalog.deleteMedia(song));
+        SongMedia media=mediaFor(song);
+        media.videoKind=SongMedia.VideoKind.NONE; media.videoStatus=SongMedia.Status.PENDING; media.version="";
+        media.videoRef=""; media.videoLabel=""; media.videoCandidateTitle=""; media.videoDurationMs=0; media.videoPlaybackVerified=false;
+        media.videoFailReason=SongMedia.FailReason.NONE; media.videoFailDetail=""; media.videoResolvedAtMs=0;
+        media.updatedAtMs=System.currentTimeMillis();
+        persistMedia(media);
         render("local-mv"); toast("已解除关联，原视频文件保留");
         resolveOnline(song, false);
     }
@@ -916,12 +1212,12 @@ public final class MainActivity extends Activity {
             final SongMedia media=mediaFor(song);
             box(rows,0xff302c3a,14,0,y,585,142);
             label(rows, (i+1) + "    " + song.title + "  ·  " + song.singer,22,WHITE,true,17,y+8,545,52);
-            button(rows,queueActionLabel(media, song.key().equals(resolvingSongKey)), "q-play-"+i, 17,y+72,150,53,0xff51485d,19,()->playSong(song),wanted);
+            button(rows,queueActionLabel(media, song.key().equals(resolvingSongKey)), "q-play-"+i, 17,y+72,150,53,0xff51485d,19,()->playSong(song,true),wanted);
             button(rows,"↑ 置顶", i==0?"q-first":"q-top-"+i, 183,y+72,150,53,0xff51485d,19,()->{
-                queue.add(0,queue.remove(position));redrawQueue("q-first");
+                queue.add(0,queue.remove(position));persistQueue();redrawQueue("q-first");
             },wanted);
             button(rows,"⌫ 删除", "q-remove-"+i, 349,y+72,150,53,0xff51485d,19,()->{
-                queue.remove(position);redrawQueue(queue.isEmpty()?"q-close":"q-first");
+                queue.remove(position);failedQueueKeys.remove(song.key());persistQueue();redrawQueue(queue.isEmpty()?"q-close":"q-first");
             },wanted);
         }
         TextView close=button(layer,"×","q-close",535,30,64,64,0xff302c3a,30,this::closeQueue,wanted);
@@ -984,7 +1280,12 @@ public final class MainActivity extends Activity {
         }
         return super.onKeyDown(keyCode,event);
     }
+    @Override protected void onStart() {
+        super.onStart();
+        activityStarted=true;
+    }
     @Override protected void onStop() {
+        activityStarted=false;
         uiHandler.removeCallbacks(hideControls);
         localPlayer.pause();
         super.onStop();
@@ -994,6 +1295,9 @@ public final class MainActivity extends Activity {
         mediaGeneration++;
         localPlayer.close();
         io.shutdown();
+        queueIo.shutdown();
+        lyricGeneration++;
+        lyricIo.shutdown();
         super.onDestroy();
     }
 }

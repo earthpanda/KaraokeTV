@@ -6,12 +6,14 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import com.ai.playback.AndroidPlayer
 import com.ai.playback.CommandResult
+import com.ai.playback.PlaybackErrorCode
 import com.ai.playback.PlaybackFailure
 import com.ai.playback.PlaybackPhase
 import com.ai.playback.PlaybackOptions
 import com.ai.playback.PlaybackSnapshot
 import com.ai.playback.SeekMode
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -49,13 +51,19 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
     private var lastPhase: PlaybackPhase? = null
     private var lastTrackCount = -1
     private var lastSelectedTrack = -1
+    private var activeGeneration: Long? = null
+    private var loadFailed = false
 
-    private val currentPhase: PlaybackPhase? get() = player?.state?.value?.phase
+    private val currentSnapshot: PlaybackSnapshot? get() = player?.state?.value?.takeIf {
+        selected && it.generation == activeGeneration
+    }
+    private val currentPhase: PlaybackPhase? get() = currentSnapshot?.phase
     fun hasSource(): Boolean = selected
     fun isPlaying(): Boolean = currentPhase == PlaybackPhase.PLAYING
-    fun isFailed(): Boolean = currentPhase == PlaybackPhase.FAILED
-    fun positionMs(): Long = player?.state?.value?.positionMs ?: 0L
-    fun durationMs(): Long = player?.state?.value?.durationMs ?: 0L
+    fun isFailed(): Boolean = loadFailed || currentPhase == PlaybackPhase.FAILED
+    fun isPreparing(): Boolean = selected && !loadFailed && activeGeneration == null
+    fun positionMs(): Long = currentSnapshot?.positionMs ?: 0L
+    fun durationMs(): Long = currentSnapshot?.durationMs ?: 0L
 
     fun attach(view: SurfaceView) {
         val current = view.holder
@@ -73,8 +81,10 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
         player?.let { return it }
         val created = try {
             AndroidPlayer.create(context.applicationContext)
+        } catch (error: CancellationException) {
+            throw error
         } catch (error: Exception) {
-            events.onNotice("播放器初始化失败")
+            if (request == generation) reportFailure(PlaybackErrorCode.PIPELINE_FAILED, "播放器初始化失败")
             return null
         }
         if (request != generation) { created.close(); return null }
@@ -85,10 +95,13 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
     }
 
     private fun onSnapshot(state: PlaybackSnapshot) {
+        if (!selected || activeGeneration != state.generation) return
+        val request = generation
         val phase = state.phase
         if (phase != lastPhase) {
             lastPhase = phase
             events.onPhase(phase, if (phase == PlaybackPhase.FAILED) state.failure else null)
+            if (request != generation || activeGeneration != state.generation) return
         }
         val count = state.audioTracks.size
         val selectedIndex = state.selectedAudioTrackIndex ?: -1
@@ -103,65 +116,90 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
         last = source
         selected = true
         wantsPlaying = true
+        activeGeneration = null
+        loadFailed = false
         lastPhase = null
         val request = ++generation
         scope.launch {
             val active = ensurePlayer(request)
-            if (active == null) { if (request == generation) selected = false; return@launch }
+            if (active == null) return@launch
             if (request != generation) return@launch
             try {
                 block(active, request)
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Exception) {
-                if (request == generation) events.onNotice("视频打开失败：${error.javaClass.simpleName}")
+                if (request == generation) reportFailure(PlaybackErrorCode.SOURCE_IO, "视频打开失败")
             }
+        }
+    }
+
+    private fun reportFailure(code: PlaybackErrorCode, message: String) {
+        activeGeneration = null
+        loadFailed = true
+        lastPhase = PlaybackPhase.FAILED
+        events.onNotice(message)
+        events.onPhase(PlaybackPhase.FAILED, PlaybackFailure(code, message))
+    }
+
+    private fun acceptLoad(active: AndroidPlayer, request: Int, result: CommandResult) {
+        if (request != generation) return
+        if (result is CommandResult.Rejected) {
+            activeGeneration = null
+            loadFailed = true
+            lastPhase = PlaybackPhase.FAILED
+            events.onPhase(PlaybackPhase.FAILED, result.failure)
+        } else {
+            activeGeneration = active.state.value.generation
+            onSnapshot(active.state.value)
         }
     }
 
     /** 播放用户明确选择的本地/已授权文件库视频（content URI）。 */
     fun openDocument(uri: Uri) {
-        if (uri.scheme != "content") { events.onNotice("请选择设备或已授权文件库中的视频"); return }
+        if (uri.scheme != "content") { reportFailure(PlaybackErrorCode.INVALID_INPUT, "请选择设备或已授权文件库中的视频"); return }
         start(Source.Document(uri)) { active, request ->
             val file = withContext(Dispatchers.IO) {
                 try { context.contentResolver.openFileDescriptor(uri, "r") } catch (error: Exception) { null }
             }
             if (request != generation) { file?.close(); return@start }
-            if (file == null) { events.onNotice("无法打开所选视频，文件可能已失效或没有访问权限"); return@start }
+            if (file == null) { reportFailure(PlaybackErrorCode.SOURCE_IO, "无法打开所选视频，请重新选择"); return@start }
             val result = file.use { active.load(it, PlaybackOptions(playWhenReady = wantsPlaying)) }
-            if (result is CommandResult.Rejected) {
-                events.onNotice("无法播放所选视频：${result.failure.code}")
-                lastPhase = PlaybackPhase.FAILED
-                events.onPhase(PlaybackPhase.FAILED, result.failure)
-            }
+            acceptLoad(active, request, result)
         }
     }
 
     /** 播放媒体解析器给出的在线视频地址（仅 http/https）。 */
     fun openNetwork(url: String) {
         val lower = url.lowercase()
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) { events.onNotice("视频地址格式不受支持"); return }
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) { reportFailure(PlaybackErrorCode.INVALID_INPUT, "视频地址格式不受支持"); return }
         start(Source.Network(url)) { active, request ->
             val result = active.loadNetwork(url, PlaybackOptions(playWhenReady = wantsPlaying))
-            if (request != generation) return@start
-            if (result is CommandResult.Rejected) {
-                events.onNotice("无法播放在线视频：${result.failure.code}")
-                lastPhase = PlaybackPhase.FAILED
-                events.onPhase(PlaybackPhase.FAILED, result.failure)
-            }
+            acceptLoad(active, request, result)
         }
     }
 
     fun toggle() {
         val active = player
         if (active == null || !selected) { events.onNotice("请先播放歌曲或选择视频"); return }
+        if (currentSnapshot == null) { events.onNotice("视频正在准备，请稍后再试"); return }
         val result = if (wantsPlaying) active.pause() else active.play()
         if (result is CommandResult.Rejected) events.onNotice("播放器暂时无法执行操作") else wantsPlaying = !wantsPlaying
     }
 
     /** 重唱：播放中回到开头；播放结束或失败后重新打开同一来源。没有可重开来源时返回 false。 */
     fun restart(): Boolean {
-        val active = player
         val source = last
-        if (active == null || source == null || !selected) return false
+        if (source == null || !selected) return false
+        if (loadFailed) {
+            when (source) {
+                is Source.Document -> openDocument(source.uri)
+                is Source.Network -> openNetwork(source.url)
+            }
+            return true
+        }
+        val active = player ?: return false
+        if (currentSnapshot == null) return false
         val phase = active.state.value.phase
         if (phase == PlaybackPhase.ENDED || phase == PlaybackPhase.FAILED) {
             when (source) {
@@ -179,6 +217,7 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
     fun switchTrack() {
         val active = player
         if (active == null || !selected) { events.onNotice("请先播放歌曲或选择视频"); return }
+        if (currentSnapshot == null) { events.onNotice("视频正在准备，请稍后再试"); return }
         val state = active.state.value
         val tracks = state.audioTracks
         if (tracks.size < 2) { events.onNotice("未发现可切换的音轨"); return }
@@ -193,6 +232,8 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
         last = null
         selected = false
         wantsPlaying = false
+        activeGeneration = null
+        loadFailed = false
         lastPhase = null
         lastTrackCount = -1
         lastSelectedTrack = -1
