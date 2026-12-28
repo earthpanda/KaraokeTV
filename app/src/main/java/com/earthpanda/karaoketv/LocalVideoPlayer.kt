@@ -1,0 +1,207 @@
+package com.earthpanda.karaoketv
+
+import android.content.Context
+import android.net.Uri
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import com.ai.playback.AndroidPlayer
+import com.ai.playback.CommandResult
+import com.ai.playback.PlaybackFailure
+import com.ai.playback.PlaybackPhase
+import com.ai.playback.PlaybackOptions
+import com.ai.playback.PlaybackSnapshot
+import com.ai.playback.SeekMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * 播放适配层：只播放应用明确交进来的媒体资源——
+ * 用户通过系统文件选择器选中的 content URI，或媒体解析器为当前歌曲解析出的在线地址
+ * （http/https，经 Playback SDK 的 loadNetwork 校验明文策略后播放）。
+ * 歌曲搜索结果的 ID、标题或 MV 标识不会被当作视频文件传进来。
+ *
+ * 阶段、失败与音轨信息统一从 SDK 的状态流转发给 [Events]，异步命令被接受不代表已经出现画面。
+ */
+class LocalVideoPlayer(private val context: Context, private val events: Events) {
+    /** 页面反馈接口。 */
+    interface Events {
+        fun onNotice(message: String)
+        fun onPhase(phase: PlaybackPhase, failure: PlaybackFailure?)
+        fun onAudioTracks(count: Int, selectedIndex: Int)
+    }
+
+    private sealed class Source {
+        data class Document(val uri: Uri) : Source()
+        data class Network(val url: String) : Source()
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var player: AndroidPlayer? = null
+    private var holder: SurfaceHolder? = null
+    private var last: Source? = null
+    private var selected = false
+    private var wantsPlaying = false
+    private var generation = 0
+    private var lastPhase: PlaybackPhase? = null
+    private var lastTrackCount = -1
+    private var lastSelectedTrack = -1
+
+    private val currentPhase: PlaybackPhase? get() = player?.state?.value?.phase
+    fun hasSource(): Boolean = selected
+    fun isPlaying(): Boolean = currentPhase == PlaybackPhase.PLAYING
+    fun isFailed(): Boolean = currentPhase == PlaybackPhase.FAILED
+    fun positionMs(): Long = player?.state?.value?.positionMs ?: 0L
+    fun durationMs(): Long = player?.state?.value?.durationMs ?: 0L
+
+    fun attach(view: SurfaceView) {
+        val current = view.holder
+        holder = current
+        current.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(h: SurfaceHolder) { if (holder === h) player?.setSurface(h.surface) }
+            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hgt: Int) = Unit
+            // 保持 holder 引用：Activity 被系统文件选择器等页面短暂盖住后 Surface 会重建，重建时需重新绑定画面。
+            override fun surfaceDestroyed(h: SurfaceHolder) { if (holder === h) player?.setSurface(null) }
+        })
+        if (current.surface?.isValid == true) player?.setSurface(current.surface)
+    }
+
+    private suspend fun ensurePlayer(request: Int): AndroidPlayer? {
+        player?.let { return it }
+        val created = try {
+            AndroidPlayer.create(context.applicationContext)
+        } catch (error: Exception) {
+            events.onNotice("播放器初始化失败")
+            return null
+        }
+        if (request != generation) { created.close(); return null }
+        player = created
+        holder?.surface?.takeIf { it.isValid }?.let(created::setSurface)
+        scope.launch { created.state.collect { onSnapshot(it) } }
+        return created
+    }
+
+    private fun onSnapshot(state: PlaybackSnapshot) {
+        val phase = state.phase
+        if (phase != lastPhase) {
+            lastPhase = phase
+            events.onPhase(phase, if (phase == PlaybackPhase.FAILED) state.failure else null)
+        }
+        val count = state.audioTracks.size
+        val selectedIndex = state.selectedAudioTrackIndex ?: -1
+        if (count != lastTrackCount || selectedIndex != lastSelectedTrack) {
+            lastTrackCount = count
+            lastSelectedTrack = selectedIndex
+            if (count > 0) events.onAudioTracks(count, selectedIndex)
+        }
+    }
+
+    private fun start(source: Source, block: suspend (AndroidPlayer, Int) -> Unit) {
+        last = source
+        selected = true
+        wantsPlaying = true
+        lastPhase = null
+        val request = ++generation
+        scope.launch {
+            val active = ensurePlayer(request)
+            if (active == null) { if (request == generation) selected = false; return@launch }
+            if (request != generation) return@launch
+            try {
+                block(active, request)
+            } catch (error: Exception) {
+                if (request == generation) events.onNotice("视频打开失败：${error.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** 播放用户明确选择的本地/已授权文件库视频（content URI）。 */
+    fun openDocument(uri: Uri) {
+        if (uri.scheme != "content") { events.onNotice("请选择设备或已授权文件库中的视频"); return }
+        start(Source.Document(uri)) { active, request ->
+            val file = withContext(Dispatchers.IO) {
+                try { context.contentResolver.openFileDescriptor(uri, "r") } catch (error: Exception) { null }
+            }
+            if (request != generation) { file?.close(); return@start }
+            if (file == null) { events.onNotice("无法打开所选视频，文件可能已失效或没有访问权限"); return@start }
+            val result = file.use { active.load(it, PlaybackOptions(playWhenReady = wantsPlaying)) }
+            if (result is CommandResult.Rejected) {
+                events.onNotice("无法播放所选视频：${result.failure.code}")
+                lastPhase = PlaybackPhase.FAILED
+                events.onPhase(PlaybackPhase.FAILED, result.failure)
+            }
+        }
+    }
+
+    /** 播放媒体解析器给出的在线视频地址（仅 http/https）。 */
+    fun openNetwork(url: String) {
+        val lower = url.lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) { events.onNotice("视频地址格式不受支持"); return }
+        start(Source.Network(url)) { active, request ->
+            val result = active.loadNetwork(url, PlaybackOptions(playWhenReady = wantsPlaying))
+            if (request != generation) return@start
+            if (result is CommandResult.Rejected) {
+                events.onNotice("无法播放在线视频：${result.failure.code}")
+                lastPhase = PlaybackPhase.FAILED
+                events.onPhase(PlaybackPhase.FAILED, result.failure)
+            }
+        }
+    }
+
+    fun toggle() {
+        val active = player
+        if (active == null || !selected) { events.onNotice("请先播放歌曲或选择视频"); return }
+        val result = if (wantsPlaying) active.pause() else active.play()
+        if (result is CommandResult.Rejected) events.onNotice("播放器暂时无法执行操作") else wantsPlaying = !wantsPlaying
+    }
+
+    /** 重唱：播放中回到开头；播放结束或失败后重新打开同一来源。没有可重开来源时返回 false。 */
+    fun restart(): Boolean {
+        val active = player
+        val source = last
+        if (active == null || source == null || !selected) return false
+        val phase = active.state.value.phase
+        if (phase == PlaybackPhase.ENDED || phase == PlaybackPhase.FAILED) {
+            when (source) {
+                is Source.Document -> openDocument(source.uri)
+                is Source.Network -> openNetwork(source.url)
+            }
+            return true
+        }
+        val result = active.seekTo(0, SeekMode.ACCURATE)
+        if (result is CommandResult.Rejected) events.onNotice("当前视频无法重唱")
+        else if (phase == PlaybackPhase.PAUSED) { active.play(); wantsPlaying = true }
+        return true
+    }
+
+    fun switchTrack() {
+        val active = player
+        if (active == null || !selected) { events.onNotice("请先播放歌曲或选择视频"); return }
+        val state = active.state.value
+        val tracks = state.audioTracks
+        if (tracks.size < 2) { events.onNotice("未发现可切换的音轨"); return }
+        val current = tracks.indexOfFirst { it.index == state.selectedAudioTrackIndex }.coerceAtLeast(0)
+        val result = active.selectAudioTrack(tracks[(current + 1) % tracks.size])
+        if (result is CommandResult.Rejected) events.onNotice("音轨切换失败") else events.onNotice("正在切换音轨，请确认原唱或伴奏")
+    }
+
+    /** 切歌或离开当前歌曲前释放旧会话：停止播放、断开 Surface，并作废旧会话尚未完成的打开请求。 */
+    fun clearSource() {
+        generation++
+        last = null
+        selected = false
+        wantsPlaying = false
+        lastPhase = null
+        lastTrackCount = -1
+        lastSelectedTrack = -1
+        player?.let { active ->
+            try { active.stop() } catch (ignored: Exception) { }
+            try { active.setSurface(null) } catch (ignored: Exception) { }
+        }
+    }
+
+    fun pause() { player?.pause(); wantsPlaying = false }
+    fun close() { generation++; player?.setSurface(null); player?.close(); player = null; selected = false; last = null; scope.cancel() }
+}

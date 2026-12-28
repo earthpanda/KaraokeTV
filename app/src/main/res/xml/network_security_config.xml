@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  明文 HTTP 只对第三方曲源酷狗的接口域与其媒体 CDN 域开放：
+  1. 歌曲搜索/榜单/普通歌单元数据走 mobilecdn*.kugou.com 的 HTTP 接口（沿用原有配置）；
+  2. MV 解析得到的媒体地址由来源下发，可能是 HTTP：
+     - kugou.com（fsmvpc.kugou.com、fsmvpc.tx.kugou.com 等，HTTPS 证书主机名不匹配）；
+     - tencentmusic.com（kgv.stream.tencentmusic.com，实测设备解析到的流媒体主机）。
+  3. Playback SDK 的 loadNetwork 会用 NetworkSecurityPolicy.isCleartextTrafficPermitted(host) 校验，
+     因此必须在 network_security_config 中按域名放行，否则在线视频会被播放器拒绝（INVALID_INPUT）。
+  这些请求不带账号、登录态或用户凭据。若后续更换媒体来源，不要为其他域名默认放开明文。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">kugou.com</domain>
+        <domain includeSubdomains="true">tencentmusic.com</domain>
+    </domain-config>
+</network-security-config>
