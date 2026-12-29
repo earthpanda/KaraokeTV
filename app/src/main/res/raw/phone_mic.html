@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#10151c">
+<title>唱点 · 手机麦克风</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(ellipse at 50% 29%,#193440 0%,transparent 55%),#10151c;color:#eff6ff;
+font:16px/1.5 system-ui,sans-serif;min-height:100vh;min-height:100svh;display:grid;place-items:center}
+main{padding:28px 24px max(22px,env(safe-area-inset-bottom));width:min(100%,460px);text-align:center}
+header,.line{display:flex;align-items:center;justify-content:space-between}
+header{font-size:18px;letter-spacing:.1em;font-weight:700}
+#state{font-size:13px;font-weight:500;letter-spacing:0;color:#b6cbd6;display:flex;align-items:center;gap:7px}
+#state:before{content:"";width:8px;height:8px;border-radius:9px;background:currentColor}
+[data-mode=live] #state{color:#65ebc1}
+h1{font-size:27px;letter-spacing:.04em;margin:clamp(30px,7vh,70px) 0 0}
+#note{color:#adbfcc;margin:8px 0 0;min-height:3em;font-size:14px;overflow-wrap:anywhere}
+button,input{font:inherit;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+button{border:0;color:inherit}
+#mic{margin:26px auto 40px;width:clamp(150px,26vh,200px);aspect-ratio:1;border-radius:100%;display:flex;
+flex-direction:column;align-items:center;justify-content:center;gap:10px;background:linear-gradient(150deg,#c8ebff,#8cc7e0);
+color:#102935;font-weight:700;font-size:21px;box-shadow:0 0 0 11px #91ceef10,0 0 0 23px #91ceef08}
+#mic:active{transform:scale(.97)}
+#mic svg{height:35%;width:35%}
+[data-mode=live] #mic{background:linear-gradient(155deg,#bafbeb,#56d6ae);box-shadow:0 0 0 12px #76f4c81c,0 0 0 24px #76f4c80b}
+#slash{display:none}
+[data-mode=muted] #slash{display:block}
+#mic:disabled{opacity:.6}
+section{padding:16px 20px;background:#ffffff08;border-radius:20px;text-align:left}
+output{color:#a3d9ef;font-variant-numeric:tabular-nums}
+input{width:100%;accent-color:#91ceef;margin:10px 0 0;height:36px}
+#end{width:100%;padding:14px;margin:16px 0 0;border-radius:15px;background:#29323c}
+footer{color:#97aaba;font-size:13px;margin-top:21px}
+@media(max-height:760px){
+ main{padding-top:16px;padding-bottom:16px}
+ h1{margin-top:24px}
+ #mic{width:clamp(136px,24vh,175px);margin:20px auto 32px}
+ footer{margin-top:16px;font-size:12px}
+}
+</style>
+</head>
+<body data-secure-port="">
+<main>
+<header>唱点<span id="state" role="status">等待开麦</span></header>
+<h1>手机麦克风</h1>
+<p id="note" aria-live="polite">请先调低电视音量，再轻点开麦</p>
+<button id="mic">
+<svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true">
+<rect x="17" y="4" width="14" height="26" rx="7"/><path d="M11 22a13 13 0 0 0 26 0M24 35v8m-7 0h14"/><path id="slash" d="M5 5l38 38"/></svg>
+<span id="action">开麦</span>
+</button>
+<section>
+<div class="line"><label for="volume">人声音量</label><output id="amount" for="volume">30%</output></div>
+<input type="range" id="volume" min="0" max="100" value="30" step="1">
+</section>
+<button id="end" hidden>断开连接</button>
+<footer>请保持页面在前台 · 仅在局域网传声，不保存录音</footer>
+</main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+const [key,level]=location.hash.slice(1).split(':');
+let session=null;
+function show(mode,status,note,action){
+  document.body.dataset.mode=mode;
+  el('state').textContent=status;
+  el('note').textContent=note;
+  el('action').textContent=action;
+  el('mic').disabled=mode==='waiting';
+  el('end').hidden=!session;
+}
+function reset(note){
+  const s=session;
+  session=null;
+  if(s){
+    clearInterval(s.heartbeat);
+    clearTimeout(s.timeout);
+    clearTimeout(s.lost);
+    clearTimeout(s.slider);
+    if(s.stream) s.stream.getTracks().forEach(t=>t.stop());
+    if(s.peer) s.peer.close();
+    if(s.joining) post(s,'leave','',true).catch(()=>{});
+    if(s.lock) s.lock.release().catch(()=>{});
+  }
+  show('off','未连接',note,'重新开麦');
+}
+async function post(s,path,body,keepalive=false){
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),path==='join'?11000:4000);
+  try{
+    const res=await fetch('/'+path,{method:'POST',body,keepalive,signal:controller.signal,
+      headers:{'X-Mic-Key':key,'X-Mic-Client':s.id}});
+    const text=await res.text();
+    if(!res.ok) throw new Error(text);
+    return text;
+  }finally{clearTimeout(timer);}
+}
+function display(s){
+  const silent=!s.track.enabled;
+  let note='正在向电视传声，轻点可静音';
+  if(!s.received)note='正在等待电视接收声音';
+  if(s.stale>=3)note='电视暂未收到声音，请检查 Wi-Fi';
+  if(el('volume').value==='0')note='人声音量为零，请向右拖动滑块';
+  if(silent)note='轻点继续传声';
+  show(silent?'muted':'live',silent?'已静音':'已连接',note,silent?'取消静音':'静音');
+}
+async function pulse(s){
+  if(session!==s)return;
+  if(s.busy){s.pending=true;return;}
+  s.busy=true;
+  try{
+    const count=Number(await post(s,'pulse',s.track.enabled?el('volume').value:'muted'));
+    if(session!==s)return;
+    s.stale=count===s.received?s.stale+1:0;
+    s.received=count;
+    if(s.peer.connectionState==='connected')display(s);
+  }catch(e){
+    if(session===s) reset('连接已中断，请确认电视仍在线后重试');
+  }finally{
+    s.busy=false;
+    if(s.pending){s.pending=false;pulse(s);}
+  }
+}
+async function start(){
+  if(!/^[A-Za-z0-9_-]{32}$/.test(key))return reset('连接信息不完整，请重新打开电视上的二维码');
+  const port=document.body.dataset.securePort;
+  if(port){
+    location.replace('https://'+location.hostname+':'+port+'/#'+key+':'+el('volume').value);
+    return;
+  }
+  if(!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.RTCPeerConnection)
+    return reset('当前浏览器无法使用麦克风，请用系统浏览器或 Chrome 打开此页');
+  const s=session={id:Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('')};
+  show('waiting','请求权限','请允许使用麦克风','等待授权');
+  try{
+    await post(s,'ready','');
+    if(session!==s)return;
+    const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:false,autoGainControl:false},video:false});
+    if(session!==s){stream.getTracks().forEach(t=>t.stop());return;}
+    s.stream=stream;
+    s.track=stream.getAudioTracks()[0];
+    s.track.onended=()=>{if(session===s)reset('麦克风已停止，请重新开麦');};
+    show('waiting','连接中','正在连接电视','连接中');
+    const pc=s.peer=new RTCPeerConnection({iceServers:[]});
+    pc.addTransceiver(s.track,{direction:'sendonly',streams:[stream]});
+    s.timeout=setTimeout(()=>{if(session===s)reset('连接超时，请检查手机和电视是否在同一局域网');},14000);
+    pc.onconnectionstatechange=async()=>{
+      if(session!==s)return;
+      if(pc.connectionState==='connected'){
+        clearTimeout(s.timeout);
+        clearTimeout(s.lost);
+        if(!s.heartbeat){
+          s.heartbeat=setInterval(()=>pulse(s),2200);
+          pulse(s);
+        }
+        display(s);
+        if(navigator.wakeLock && !s.lock){
+          try{
+            const lock=await navigator.wakeLock.request('screen');
+            if(session===s)s.lock=lock;else lock.release();
+          }catch(e){}
+        }
+      }else if(pc.connectionState==='disconnected'){
+        show('waiting','正在重连','请保持 Wi-Fi 连接','重连中');
+        s.lost=setTimeout(()=>{if(session===s)reset('网络已断开，请重新开麦');},5000);
+      }else if(pc.connectionState==='failed')reset('传声中断，请重新开麦');
+    };
+    const offer=await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    if(session!==s)return;
+    s.joining=true;
+    const answer=await post(s,'join',offer.sdp);
+    if(session===s)await pc.setRemoteDescription({type:'answer',sdp:answer});
+  }catch(e){
+    if(session!==s)return;
+    const messages={NotAllowedError:'请在浏览器的网站设置中允许使用麦克风，再重试',NotFoundError:'未找到麦克风',NotReadableError:'麦克风可能被其他应用占用'};
+    reset(messages[e.name] || (/^[\u4e00-\u9fff]/.test(e.message)?e.message:'无法连接电视，请检查 Wi-Fi 或重新打开连接页面'));
+  }
+}
+el('mic').onclick=()=>{
+  if(!session)return start();
+  session.track.enabled=!session.track.enabled;
+  display(session);
+  pulse(session);
+};
+el('volume').oninput=()=>{
+  el('amount').textContent=el('volume').value+'%';
+  const s=session;
+  if(!s || !s.heartbeat)return;
+  if(s.peer.connectionState==='connected')display(s);
+  clearTimeout(s.slider);
+  s.slider=setTimeout(()=>pulse(s),70);
+};
+el('end').onclick=()=>reset('已断开，轻点可再次连接');
+window.addEventListener('pagehide',()=>reset('已停止传声，轻点可再次连接'));
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden && session && session.stream)reset('切到后台已停止传声，轻点可再次连接');
+});
+window.addEventListener('hashchange',()=>location.reload());
+if(location.protocol==='https:' && /^\d{1,3}$/.test(level)){
+  history.replaceState(null,'','/#'+key);
+  el('volume').value=level;
+  el('amount').textContent=el('volume').value+'%';
+  start();
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,327 @@
+package com.earthpanda.karaoketv;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.media.AudioAttributes;
+import android.net.LinkAddress;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
+
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.qrcode.QRCodeWriter;
+
+import java.io.IOException;
+import java.net.BindException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import livekit.org.webrtc.AudioTrack;
+import livekit.org.webrtc.DataChannel;
+import livekit.org.webrtc.IceCandidate;
+import livekit.org.webrtc.MediaConstraints;
+import livekit.org.webrtc.MediaStream;
+import livekit.org.webrtc.PeerConnection;
+import livekit.org.webrtc.PeerConnectionFactory;
+import livekit.org.webrtc.RtpReceiver;
+import livekit.org.webrtc.SdpObserver;
+import livekit.org.webrtc.SessionDescription;
+import livekit.org.webrtc.audio.JavaAudioDeviceModule;
+
+/** One foreground session. Native peer calls and teardown are serialized off the UI thread. */
+final class MicSession {
+    interface Listener {
+        void changed(MicSession source, Bitmap code, String host, String state, boolean paired);
+    }
+
+    private final Context context;
+    private final Listener listener;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
+    private volatile boolean closed;
+    private MicServer server;
+    private PeerConnectionFactory factory;
+    private LinkAddress address;
+    private Bitmap qr;
+    private static final int MAX_PHONES = 4;
+    private final Map<String, Call> calls = new LinkedHashMap<>();
+    private String lastState;
+
+    MicSession(Context context, Listener listener) {
+        this.context = context.getApplicationContext();
+        this.listener = listener;
+    }
+
+    void start() {
+        worker.execute(() -> {
+            try {
+                address = MicServer.localAddress(context);
+                // Keep the browser origin stable so it can reuse an existing site permission.
+                server = new MicServer(context, address, 42443, this::request);
+                try {
+                    server.open();
+                } catch (BindException busy) {
+                    server.stop();
+                    server = new MicServer(context, address, 0, this::request);
+                    server.open();
+                }
+                if (closed) return;
+                qr = encode(server.pairingUrl());
+                publish("等待手机扫码");
+                worker.scheduleWithFixedDelay(this::check, 2, 2, TimeUnit.SECONDS);
+            } catch (Exception | LinkageError e) {
+                Log.w("PhoneMic", "Local service failed", e);
+                fail(address == null ? "请连接家庭 Wi-Fi 或有线网络" : "连接服务启动失败，请重试");
+            }
+        });
+    }
+
+    private static Bitmap encode(String url) throws Exception {
+        BitMatrix bits = new QRCodeWriter().encode(url, BarcodeFormat.QR_CODE, 0, 0);
+        int side = bits.getWidth();
+        int[] colors = new int[side * side];
+        for (int i = 0; i < colors.length; i++) colors[i] = bits.get(i % side, i / side) ? 0xff10111a : 0xffffffff;
+        return Bitmap.createBitmap(colors, side, side, Bitmap.Config.ARGB_8888);
+    }
+
+    private void publish(String state) {
+        if (state.equals(lastState)) return;
+        lastState = state;
+        Bitmap image = qr;
+        String host = image == null ? "" : server.authority();
+        boolean paired = !calls.isEmpty();
+        ui.post(() -> { if (!closed) listener.changed(this, image, host, state, paired); });
+    }
+
+    private void check() {
+        try {
+            if (!address.equals(MicServer.localAddress(context))) throw new IOException();
+        } catch (Exception e) {
+            fail("网络已变化，请重新连接");
+            return;
+        }
+        for (Call call : new ArrayList<>(calls.values())) {
+            if (SystemClock.elapsedRealtime() - call.lastSeen > 9000) drop(call,"手机已断开，可重新连接");
+            else if (call.connected) call.stats();
+        }
+    }
+
+    private void fail(String message) {
+        release();
+        publish(message);
+        worker.shutdown();
+    }
+
+    private void release() {
+        for (Call call : calls.values()) call.dispose();
+        calls.clear();
+        if (factory != null) { factory.dispose(); factory = null; }
+        if (server != null) { server.stop(); server = null; }
+        qr = null;
+    }
+
+    void close() {
+        closed = true;
+        execute(() -> {
+            release();
+            worker.shutdown();
+        });
+    }
+
+    private void execute(Runnable work) {
+        try { worker.execute(work); } catch (RejectedExecutionException ignored) { /* Already closed. */ }
+    }
+
+    private String request(String path, String client, String ip, String body) throws Exception {
+        return worker.submit(() -> {
+            if (closed || server == null) return null;
+            if ("/ready".equals(path)) return calls.size() < MAX_PHONES ? "ok" : null;
+            if ("/join".equals(path)) {
+                if (calls.containsKey(client) || calls.size() >= MAX_PHONES) return null;
+                String offer = MicSdp.filter(body, ip, true);
+                Call call = new Call(client, ip);
+                calls.put(client,call);
+                try {
+                    if (factory == null) createFactory();
+                    status();
+                    return call.answer(offer);
+                } catch (Exception | LinkageError e) {
+                    Log.w("PhoneMic", "Audio connection failed", e);
+                    drop(call,"连接未成功，请在手机上重试");
+                    throw new IOException();
+                }
+            }
+            Call call = calls.get(client);
+            if (call == null || !ip.equals(call.ip)) return null;
+            if ("/leave".equals(path)) {
+                drop(call,"手机已断开，可重新连接");
+            } else if ("/pulse".equals(path)) {
+                call.lastSeen = SystemClock.elapsedRealtime();
+                call.muted = "muted".equals(body);
+                if (!call.muted) call.volume = Math.max(0, Math.min(100, Integer.parseInt(body)));
+                call.applyVolume();
+                status();
+                return Long.toString(call.received);
+            } else return null;
+            return "ok";
+        }).get(10, TimeUnit.SECONDS);
+    }
+
+    private void createFactory() {
+        PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context)
+                .setEnableInternalTracer(false).createInitializationOptions());
+        AudioAttributes media = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build();
+        JavaAudioDeviceModule audio = JavaAudioDeviceModule.builder(context)
+                .setAudioAttributes(media).setUseLowLatency(true).setEnableVolumeLogger(false)
+                .setAudioTrackErrorCallback(new JavaAudioDeviceModule.AudioTrackErrorCallback() {
+                    private void failed() {
+                        execute(() -> {
+                            for (Call call : new ArrayList<>(calls.values())) drop(call,"人声播放失败，请重新连接");
+                        });
+                    }
+                    @Override public void onWebRtcAudioTrackInitError(String error) { failed(); }
+                    @Override public void onWebRtcAudioTrackStartError(JavaAudioDeviceModule.AudioTrackStartErrorCode code, String error) { failed(); }
+                    @Override public void onWebRtcAudioTrackError(String error) { failed(); }
+                }).createAudioDeviceModule();
+        try {
+            PeerConnectionFactory.Options options = new PeerConnectionFactory.Options();
+            options.disableNetworkMonitor = true;
+            factory = PeerConnectionFactory.builder().setOptions(options).setAudioDeviceModule(audio).createPeerConnectionFactory();
+        } finally { audio.release(); }
+    }
+
+    private void status() {
+        int active = 0, connected = 0;
+        for (Call call : calls.values()) {
+            if (call.connected) {
+                connected++;
+                if (!call.muted && call.volume > 0 && call.receiving()) active++;
+            }
+        }
+        if (connected == 0) publish("手机连接中");
+        else if (calls.size() > 1) publish(connected + " 部连接 · " + active + " 部开麦");
+        else {
+            Call current = calls.values().iterator().next();
+            if (current.muted || current.volume == 0) publish("手机已静音");
+            else publish(current.receiving() ? "手机已开麦 · " + current.volume + "%" : "等待手机传声");
+        }
+    }
+
+    private void drop(Call call, String message) {
+        calls.remove(call.id);
+        call.dispose();
+        if (calls.isEmpty()) publish(message);
+        else status();
+    }
+
+    private final class Call implements PeerConnection.Observer {
+        final String id, ip;
+        final CompletableFuture<Void> gathered = new CompletableFuture<>();
+        final StringBuffer candidates = new StringBuffer();
+        long lastSeen = SystemClock.elapsedRealtime();
+        long received, lastAudio;
+        PeerConnection peer;
+        AudioTrack track;
+        boolean connected, muted;
+        int volume;
+
+        Call(String id, String ip) { this.id = id; this.ip = ip; }
+
+        String answer(String offer) throws Exception {
+            PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(Collections.emptyList());
+            config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
+            config.tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.DISABLED;
+            config.audioJitterBufferFastAccelerate = true;
+            peer = factory.createPeerConnection(config, this);
+            if (peer == null) throw new IOException();
+            peer.setAudioRecording(false);
+            SdpResult incoming = new SdpResult();
+            peer.setRemoteDescription(incoming, new SessionDescription(SessionDescription.Type.OFFER, offer));
+            incoming.await();
+            for (RtpReceiver receiver : peer.getReceivers()) {
+                if (receiver.track() instanceof AudioTrack) track = (AudioTrack) receiver.track();
+            }
+            if (track == null) throw new IOException();
+            applyVolume();
+            SdpResult answer = new SdpResult();
+            peer.createAnswer(answer, new MediaConstraints());
+            SdpResult outgoing = new SdpResult();
+            peer.setLocalDescription(outgoing, answer.await());
+            outgoing.await();
+            gathered.get(3, TimeUnit.SECONDS);
+            lastSeen = SystemClock.elapsedRealtime();
+            String sdp = peer.getLocalDescription().description;
+            if (!sdp.contains("a=candidate:")) sdp += candidates;
+            if (!sdp.contains("a=candidate:")) throw new IOException("No local ICE candidate");
+            return MicSdp.filter(sdp, server.getHostname(), false);
+        }
+
+        void applyVolume() { if (track != null) track.setVolume(muted ? 0 : volume / 100.0); }
+        boolean receiving() { return received > 0 && SystemClock.elapsedRealtime() - lastAudio < 6500; }
+        void dispose() {
+            if (peer != null) peer.dispose();
+            peer = null;
+            track = null;
+        }
+
+        void stats() {
+            peer.getStats(report -> {
+                for (livekit.org.webrtc.RTCStats stat : report.getStatsMap().values()) {
+                    if (!"inbound-rtp".equals(stat.getType())) continue;
+                    Map<String, Object> m = stat.getMembers();
+                    Object packets = m.get("packetsReceived");
+                    if (packets instanceof Number) execute(() -> {
+                        if (calls.get(id) != this) return;
+                        long count = ((Number) packets).longValue();
+                        if (count > received) lastAudio = SystemClock.elapsedRealtime();
+                        received = count;
+                        status();
+                    });
+                }
+            });
+        }
+
+        @Override public void onIceGatheringChange(PeerConnection.IceGatheringState state) {
+            if (state == PeerConnection.IceGatheringState.COMPLETE) gathered.complete(null);
+        }
+        @Override public void onConnectionChange(PeerConnection.PeerConnectionState state) {
+            execute(() -> {
+                if (calls.get(id) != this) return;
+                connected = state == PeerConnection.PeerConnectionState.CONNECTED;
+                if (state == PeerConnection.PeerConnectionState.FAILED || state == PeerConnection.PeerConnectionState.CLOSED)
+                    drop(this,"手机已断开，可重新连接");
+                else status();
+            });
+        }
+        @Override public void onIceConnectionChange(PeerConnection.IceConnectionState state) {}
+        @Override public void onSignalingChange(PeerConnection.SignalingState state) {}
+        @Override public void onIceConnectionReceivingChange(boolean receiving) {}
+        @Override public void onIceCandidate(IceCandidate candidate) {
+            candidates.append("a=").append(candidate.sdp).append("\r\n");
+        }
+        @Override public void onIceCandidatesRemoved(IceCandidate[] candidates) {}
+        @Override public void onAddStream(MediaStream stream) {}
+        @Override public void onRemoveStream(MediaStream stream) {}
+        @Override public void onDataChannel(DataChannel channel) {}
+        @Override public void onRenegotiationNeeded() {}
+    }
+
+    private static final class SdpResult implements SdpObserver {
+        final CompletableFuture<SessionDescription> result = new CompletableFuture<>();
+        SessionDescription await() throws Exception { return result.get(2, TimeUnit.SECONDS); }
+        @Override public void onCreateSuccess(SessionDescription sdp) { result.complete(sdp); }
+        @Override public void onSetSuccess() { result.complete(null); }
+        @Override public void onCreateFailure(String error) { result.completeExceptionally(new IOException(error)); }
+        @Override public void onSetFailure(String error) { result.completeExceptionally(new IOException(error)); }
+    }
+}
