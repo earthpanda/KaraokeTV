@@ -12,6 +12,7 @@ import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 
 import java.io.ByteArrayInputStream;
 import java.math.BigInteger;
+import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.SecureRandom;
@@ -19,6 +20,7 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 import javax.security.auth.x500.X500Principal;
@@ -27,6 +29,17 @@ import javax.security.auth.x500.X500Principal;
 final class MicCertificate {
     private static final long DAY = TimeUnit.DAYS.toMillis(1);
     private static final X500Principal NAME = new X500Principal("CN=Local Microphone");
+
+    // Display only. Some mobile certificate viewers show just the legacy fingerprint.
+    static String fingerprint(X509Certificate cert, String algorithm) throws Exception {
+        byte[] bytes = MessageDigest.getInstance(algorithm).digest(cert.getEncoded());
+        StringBuilder result = new StringBuilder();
+        for (byte b : bytes) {
+            if (result.length() > 0) result.append(':');
+            result.append(String.format(Locale.ROOT, "%02X", b & 0xff));
+        }
+        return result.toString();
+    }
 
     static boolean matches(X509Certificate cert, String address) throws Exception {
         long now = System.currentTimeMillis();

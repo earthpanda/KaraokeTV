@@ -16,7 +16,7 @@ header{font-size:18px;letter-spacing:.1em;font-weight:700}
 #state:before{content:"";width:8px;height:8px;border-radius:9px;background:currentColor}
 [data-mode=live] #state{color:#65ebc1}
 h1{font-size:27px;letter-spacing:.04em;margin:clamp(30px,7vh,70px) 0 0}
-#note{color:#adbfcc;margin:8px 0 0;min-height:3em;font-size:14px;overflow-wrap:anywhere}
+#note{color:#c1d1da;margin:8px auto 0;min-height:3em;font-size:14px;overflow-wrap:anywhere;white-space:pre-line}
 button,input{font:inherit;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 button{border:0;color:inherit}
 #mic{margin:26px auto 40px;width:clamp(150px,26vh,200px);aspect-ratio:1;border-radius:100%;display:flex;
@@ -65,7 +65,8 @@ body[data-mode] #end{margin-top:12px;padding:12px}
 <main>
 <header>唱点<span id="state" role="status">等待开麦</span></header>
 <h1 id="title">手机麦克风</h1>
-<p id="note" aria-live="polite">请先调低电视音量，再轻点开麦</p>
+<p id="note" aria-live="polite">请先调低电视音量，再点「开麦」
+允许使用麦克风后，声音才会传到电视</p>
 <button id="mic">
 <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true">
 <rect x="17" y="4" width="14" height="26" rx="7"/><path d="M11 22a13 13 0 0 0 26 0M24 35v8m-7 0h14"/><path id="slash" d="M5 5l38 38"/></svg>
@@ -90,7 +91,7 @@ body[data-mode] #end{margin-top:12px;padding:12px}
 </div>
 </section>
 <button id="end" hidden>断开连接</button>
-<footer>请保持页面在前台 · 电视记住调音，不保存录音</footer>
+<footer>仅在局域网内传声 · 不保存录音<br>唱歌时请保持页面在前台</footer>
 </main>
 <script>
 'use strict';
@@ -230,7 +231,7 @@ function show(mode,status,note,action){
   el('end').hidden=!session;
   el('mix').hidden=!(session && session.heartbeat);
 }
-function reset(note){
+function reset(note,status='未连接',action='重新开麦'){
   const s=session;
   session=null;
   if(s){
@@ -247,14 +248,21 @@ function reset(note){
   if(removed){
     show('off','已移除','电视已移除这部手机，如需加入请重新扫码','已断开');
     el('mic').disabled=true;
-  }else show('off','未连接',note,'重新开麦');
+  }else show('off',status,note,action);
+}
+function rescan(note){
+  reset(note,'请重新扫码','等待扫码');
+  el('mic').disabled=true;
+}
+function full(){
+  reset('已有 4 部手机占用麦位。\n有人退出后，再点下方按钮试试。','麦位已满','再试一次');
 }
 function pairingEnded(error){
   if(error.message==='removed'){
     removed=true;
     try{history.replaceState(null,'',location.pathname);}catch(e){}
   }
-  reset('配对已结束，请重新扫码');
+  rescan('电视上的连接已结束。\n请用手机相机扫描电视上的新二维码。');
 }
 async function phoneName(){
   const ua=navigator.userAgent;
@@ -329,7 +337,7 @@ function reconnect(s){
   if(document.hidden || s.track.readyState!=='live')return reset('传声已停止，请重新开麦');
   clearPeer(s);
   if(!s.deadline)s.deadline=setTimeout(()=>{
-    if(session===s)reset('重连超时，请检查 Wi-Fi 或重新扫码');
+    if(session===s)reset('请确认手机和电视仍连着同一 Wi-Fi。\n如果电视换了二维码，请重新扫码。','暂时连不上电视');
   },22000);
   display(s);
   const delay=Math.min(4000,450*Math.pow(2,s.attempt++));
@@ -424,22 +432,22 @@ async function connect(s,retry){
   }catch(e){
     if(session!==s || (pc && s.peer!==pc))return;
     if(e.status===403)return pairingEnded(e);
-    if(!retry && e.status===409)return reset('麦克风已满，请稍后重试');
+    if(!retry && e.status===409)return full();
     reconnect(s);
   }
 }
 async function start(){
   if(removed)return;
-  if(!/^[A-Za-z0-9_-]{32}$/.test(key))return reset('配对信息不完整，请用系统相机重新扫码');
+  if(!/^[A-Za-z0-9_-]{32}$/.test(key))return rescan('没有收到完整的连接信息。\n请用手机相机扫描电视上的二维码。');
   if(!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.RTCPeerConnection)
-    return reset('当前页面无法使用麦克风，请用系统相机扫码，在系统浏览器打开');
+    return rescan('这里无法使用麦克风。\n请用手机相机扫码，在系统浏览器里打开。');
   const s=session={id:Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join(''),
     attempt:0,edits:editedVoice?{volume:el('volume').value}:{}};
   show('waiting','连接中','正在检查电视上的空闲麦位','连接中');
   try{
     await post(s,'ready','');
     if(session!==s)return;
-    show('waiting','请求权限','请允许使用麦克风','等待授权');
+    show('waiting','等待授权','请在手机弹窗里允许使用麦克风。\n声音只传到电视，不保存录音。','等待授权');
     const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:false,autoGainControl:false},video:false});
     if(session!==s){stream.getTracks().forEach(t=>t.stop());return;}
     s.stream=stream;
@@ -451,10 +459,16 @@ async function start(){
     await connect(s,false);
   }catch(e){
     if(session!==s)return;
-    if(e.status===409)return reset('4 个麦位都已占用，请等有人退出后再开麦');
+    if(e.status===409)return full();
     if(e.status===403)return pairingEnded(e);
-    const messages={NotAllowedError:'请在浏览器的网站设置中允许使用麦克风，再重试',NotFoundError:'未找到麦克风',NotReadableError:'麦克风可能被其他应用占用'};
-    reset(messages[e.name] || '无法连接电视，请确认连接同一 Wi-Fi，并用系统相机重新扫码');
+    if(e.name==='NotAllowedError' || e.name==='SecurityError'){
+      if(/MicroMessenger/i.test(navigator.userAgent))
+        return rescan('微信里没有开启麦克风。\n请用手机相机扫码，在系统浏览器里开麦。');
+      return reset('请在浏览器的网站设置中允许使用麦克风，\n再回来点「开麦」。','麦克风未开启','开麦');
+    }
+    if(e.name==='NotFoundError')return reset('没有找到麦克风，请检查手机的音频设备。','找不到麦克风');
+    if(e.name==='NotReadableError')return reset('请先结束通话或关闭正在录音的应用，再试一次。','麦克风暂不可用');
+    reset('请确认手机和电视连着同一 Wi-Fi。\n如果电视换了二维码，请重新扫码。','暂时连不上电视');
   }
 }
 el('mic').onclick=()=>{

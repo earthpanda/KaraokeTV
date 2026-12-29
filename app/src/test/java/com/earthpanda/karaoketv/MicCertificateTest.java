@@ -17,6 +17,8 @@ public class MicCertificateTest {
         X509Certificate cert = MicCertificate.issue(pair.getPrivate(), pair.getPublic(), "192.0.2.5");
         cert.verify(pair.getPublic());
         cert.checkValidity();
+        assertTrue(MicCertificate.fingerprint(cert, "SHA-256").matches("[A-F0-9]{2}(:[A-F0-9]{2}){31}"));
+        assertTrue(MicCertificate.fingerprint(cert, "SHA-1").matches("[A-F0-9]{2}(:[A-F0-9]{2}){19}"));
         assertTrue(MicCertificate.matches(cert, "192.0.2.5"));
         assertFalse(MicCertificate.matches(cert, "192.0.2.6"));
         assertTrue(cert.getExtendedKeyUsage().contains("1.3.6.1.5.5.7.3.1"));

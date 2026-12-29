@@ -54,6 +54,7 @@ final class MicSession {
     private PeerConnectionFactory factory;
     private LinkAddress address;
     private Bitmap qr;
+    private volatile MicServer.ConnectionInfo connectionInfo;
     private final MicRoster roster = new MicRoster();
     private MicRoster.Seat[] lastSeats;
     private final Map<String, Call> calls = new LinkedHashMap<>();
@@ -67,6 +68,8 @@ final class MicSession {
         this.context = context.getApplicationContext();
         this.listener = listener;
     }
+
+    MicServer.ConnectionInfo connectionInfo() { return connectionInfo; }
 
     void start() {
         worker.execute(() -> {
@@ -84,6 +87,7 @@ final class MicSession {
                     server.open();
                 }
                 if (closed) return;
+                connectionInfo = server.connectionInfo();
                 qr = encode(server.pairingUrl());
                 publish("等待手机扫码");
                 worker.scheduleWithFixedDelay(this::check, 2, 2, TimeUnit.SECONDS);
@@ -152,6 +156,7 @@ final class MicSession {
     }
 
     private void release() {
+        connectionInfo = null;
         for (Call call : calls.values()) call.dispose();
         calls.clear();
         if (factory != null) { factory.dispose(); factory = null; }

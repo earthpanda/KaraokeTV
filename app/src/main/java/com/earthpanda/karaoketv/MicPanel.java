@@ -29,6 +29,8 @@ final class MicPanel extends FrameLayout {
     final FrameLayout qrTarget;
     private final Tile[] tiles = new Tile[MicRoster.CAPACITY];
     private Bitmap displayed;
+    private FrameLayout guide, details;
+    private TextView origin, shaFirst, shaLast, legacy;
 
     MicPanel(Context context, float scale, boolean large, Runnable open, Consumer<MicRoster.Seat> remove) {
         super(context);
@@ -68,15 +70,54 @@ final class MicPanel extends FrameLayout {
             Tile tile = tiles[i] = new Tile(context, i+1, width, tileHeight);
             place(this, tile, x + (i%2)*(width+gap), row + (i/2)*(tileHeight+gap), width, tileHeight);
         }
+        if (large) buildGuide(context);
+    }
+
+    private void buildGuide(Context context) {
+        guide = new FrameLayout(context);
+        details = new FrameLayout(context);
+        for (FrameLayout box : new FrameLayout[]{guide, details}) {
+            box.setBackground(surface(0xff222e37, 16, false));
+            place(this, box, 33, 447, 1154, 185);
+        }
+        label(guide,"手机直连电视",24,BLUE,true,26,16,212,44);
+        label(guide,"开麦后，声音只在局域网内传输。电视不保存录音。",22,TEXT,false,246,16,890,44);
+        label(guide,"微信打不开？",24,BLUE,true,26,70,212,44);
+        label(guide,"请用手机自带的相机重新扫码，在系统浏览器里打开。",22,TEXT,false,246,70,890,44);
+        label(guide,"提示证书问题？",24,BLUE,true,26,124,212,44);
+        label(guide,"证书由这台电视签发。可在下方核对，无法确认时请关闭网页。",22,TEXT,false,246,124,890,44);
+        details.setVisibility(GONE);
+        origin = label(details,"",22,BLUE,true,26,10,500,38);
+        label(details,"请与手机证书详情逐项核对。信息不符或看不到时，请退出。",19,TEXT,false,534,10,606,38);
+        label(details,"SHA-256",21,SUB,true,26,51,145,39);
+        shaFirst = label(details,"",22,TEXT,false,175,51,950,39);
+        shaLast = label(details,"",22,TEXT,false,175,87,950,39);
+        label(details,"SHA-1",21,SUB,true,26,131,145,39);
+        legacy = label(details,"",22,TEXT,false,175,131,950,39);
+        for (TextView row : new TextView[]{shaFirst,shaLast,legacy}) row.setTypeface(Typeface.MONOSPACE);
+    }
+
+    boolean toggleDetails(MicServer.ConnectionInfo info) {
+        boolean show = info != null && details.getVisibility() != VISIBLE;
+        if (show) {
+            origin.setText(info.origin);
+            int split = info.sha256.indexOf(':', info.sha256.length()/2);
+            shaFirst.setText(info.sha256.substring(0,split));
+            shaLast.setText(info.sha256.substring(split+1));
+            legacy.setText(info.sha1);
+        }
+        details.setVisibility(show ? VISIBLE : GONE);
+        guide.setVisibility(show ? GONE : VISIBLE);
+        return show;
     }
 
     void bind(Bitmap code, String state, MicRoster.Seat[] seats) {
         int online = 0;
-        boolean occupied = false;
+        int occupied = 0;
         for (int i = 0; i < tiles.length; i++) {
             MicRoster.Seat seat = seats[i];
             if (seat != null && seat.connected()) online++;
-            if (seat != null && seat.occupied()) occupied = true;
+            if (seat != null && seat.occupied()) occupied++;
             tiles[i].bind(seat);
         }
         count.setText("已连接  " + online + " / " + tiles.length);
@@ -89,11 +130,13 @@ final class MicPanel extends FrameLayout {
         qr.setVisibility(ready ? VISIBLE : INVISIBLE);
         placeholder.setVisibility(ready ? INVISIBLE : VISIBLE);
         placeholder.setText(state.startsWith("正在准备") ? "正在准备…" : "点击开启");
-        caption.setText(ready ? (large ? "扫码开麦" : "点击放大二维码") : "手机麦克风");
+        caption.setText(ready ? (large ? "用手机相机扫码" : "放大二维码 · 连接帮助") : "手机麦克风");
         qrTarget.setContentDescription(caption.getText());
         hint.setText(!ready ? (state.isEmpty() ? "点击左侧开启手机扫码连接" : state)
-                : occupied ? "同一 Wi-Fi 下扫码开麦，选中麦位可移除"
-                : "手机连接同一 Wi-Fi，扫码即可开麦");
+                : occupied == tiles.length ? "麦位已满，可选中麦位移除手机"
+                : occupied > 0 ? "同一 Wi-Fi 下扫码加入，选中麦位可移除"
+                : large ? "手机连接同一 Wi-Fi，扫码后点「开麦」并允许使用麦克风"
+                : "同一 Wi-Fi 下用手机相机扫码，遇到证书提示请看连接帮助");
     }
 
     boolean focusFirstPhone() {

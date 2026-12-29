@@ -62,6 +62,21 @@ final class MicServer extends NanoHTTPD {
     private final String page;
     private final Signaling signaling;
     private final Supplier<MicTuning> tuning;
+    private final java.security.cert.X509Certificate certificate;
+
+    static final class ConnectionInfo {
+        final String origin, sha256, sha1;
+
+        private ConnectionInfo(String origin, java.security.cert.X509Certificate certificate) throws Exception {
+            this.origin = origin;
+            sha256 = MicCertificate.fingerprint(certificate, "SHA-256");
+            sha1 = MicCertificate.fingerprint(certificate, "SHA-1");
+        }
+    }
+
+    ConnectionInfo connectionInfo() throws Exception {
+        return new ConnectionInfo(origin(), certificate);
+    }
 
     MicServer(Context context, LinkAddress address, int port, Signaling signaling, Supplier<MicTuning> tuning) throws Exception {
         super(address.getAddress().getHostAddress(), port);
@@ -78,7 +93,9 @@ final class MicServer extends NanoHTTPD {
             while ((n = in.read(buffer)) != -1) bytes.write(buffer, 0, n);
             page = bytes.toString("UTF-8");
         }
-        makeSecure(localTls(getHostname()), null);
+        KeyStore keys = localKeys(getHostname());
+        certificate = (java.security.cert.X509Certificate) keys.getCertificate(ALIAS);
+        makeSecure(localTls(keys), null);
         setAsyncRunner(new LimitedClients());
     }
 
@@ -86,9 +103,8 @@ final class MicServer extends NanoHTTPD {
         start(6000, true);
     }
 
-    String pairingUrl() {
-        return "https://" + getHostname() + ":" + getListeningPort() + "/#" + token;
-    }
+    private String origin() { return "https://" + getHostname() + ":" + getListeningPort(); }
+    String pairingUrl() { return origin() + "/#" + token; }
 
     private Response html(String content) {
         content = content.replace("data-defaults=\"\"", "data-defaults=\"" + tuning.get().encode() + "\"");
@@ -99,8 +115,10 @@ final class MicServer extends NanoHTTPD {
         return r;
     }
 
-    private static synchronized SSLServerSocketFactory localTls(String host) throws Exception {
-        final String alias = "phone-mic-local";
+    private static final String ALIAS = "phone-mic-local";
+
+    private static synchronized KeyStore localKeys(String host) throws Exception {
+        final String alias = ALIAS;
         KeyStore keys = KeyStore.getInstance("AndroidKeyStore");
         keys.load(null);
         // Android's TLS provider passes the already hashed handshake to the signing key.
@@ -120,6 +138,10 @@ final class MicServer extends NanoHTTPD {
             java.security.cert.X509Certificate cert = MicCertificate.issue(key, current.getPublicKey(), host);
             keys.setKeyEntry(alias, key, null, new java.security.cert.Certificate[]{cert});
         }
+        return keys;
+    }
+
+    private static SSLServerSocketFactory localTls(KeyStore keys) throws Exception {
         KeyManagerFactory km = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
         km.init(keys, null);
         SSLContext tls = SSLContext.getInstance("TLS");
