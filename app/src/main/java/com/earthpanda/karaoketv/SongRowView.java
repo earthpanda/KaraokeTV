@@ -120,9 +120,12 @@ class SongRowView extends FrameLayout {
         invalidate();
     }
 
+    boolean translucent;
+
     @Override protected void onDraw(Canvas canvas) {
-        paint.setColor(hasFocus() ? focusColor : 0xff1b1e20);
+        paint.setColor(hasFocus() ? focusColor : translucent ? 0x66283740 : 0xff1b1e20);
         canvas.drawRoundRect(0, inset, getWidth(), getHeight() - inset, radius, radius, paint);
+        paint.setAlpha(255);
         float cy = getHeight() * .5f;
         canvas.drawText(title, titleLeft, cy + titleOffset - (singer.isEmpty() ? 0 : spacing), titlePaint);
         if (!singer.isEmpty()) canvas.drawText(singer, titleLeft, cy + spacing + singerOffset, singerPaint);

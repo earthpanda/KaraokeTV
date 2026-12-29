@@ -58,6 +58,22 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
     private var lastSelectedTrack = -1
     private var activeGeneration: Long? = null
     private var loadFailed = false
+    private var retryCount = 0
+    private var resumeMs = 0L
+    private var reconnect: Job? = null
+    fun trackCount() = currentSnapshot?.audioTracks?.size ?: 0
+    fun canSeek() = currentSnapshot?.let {
+        it.seekable && (it.durationMs ?: 0L) > 0 && it.phase in
+            listOf(PlaybackPhase.PLAYING, PlaybackPhase.PAUSED, PlaybackPhase.BUFFERING)
+    } == true
+    fun seek(ms: Long): Boolean {
+        val active = player ?: return false
+        if (!canSeek()) return false
+        val target = ms.coerceIn(0, durationMs())
+        if (active.seekTo(target, SeekMode.ACCURATE) is CommandResult.Rejected) return false
+        resumeMs = target
+        return true
+    }
 
     private val currentSnapshot: PlaybackSnapshot? get() = player?.state?.value?.takeIf {
         selected && it.generation == activeGeneration
@@ -126,6 +142,10 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
         if (!selected || activeGeneration != state.generation) return
         val request = generation
         val phase = state.phase
+        if (phase == PlaybackPhase.PLAYING || phase == PlaybackPhase.PAUSED) {
+            if (state.seekable && state.positionMs > 0) resumeMs = state.positionMs
+        }
+        if (phase == PlaybackPhase.FAILED && retryNetwork(state.failure)) return
         if (phase != lastPhase) {
             lastPhase = phase
             events.onPhase(phase, if (phase == PlaybackPhase.FAILED) state.failure else null)
@@ -141,6 +161,11 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
     }
 
     private fun start(source: Source, block: suspend (AndroidPlayer, Int) -> Unit) {
+        reconnect?.cancel()
+        reconnect = null
+        retryCount = 0
+        resumeMs = 0
+        lastTrackCount = -1
         last = source
         selected = true
         wantsPlaying = true
@@ -170,9 +195,36 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
         events.onPhase(PlaybackPhase.FAILED, PlaybackFailure(code, message))
     }
 
+    private fun retryNetwork(failure: PlaybackFailure?): Boolean {
+        val source = last as? Source.Network ?: return false
+        val active = player ?: return false
+        if (!selected || retryCount >= 2 || failure?.code != PlaybackErrorCode.SOURCE_IO ||
+            failure.diagnostic == "http_404") return false
+        val request = generation
+        val attempt = ++retryCount
+        activeGeneration = null
+        lastPhase = null
+        events.onPhase(PlaybackPhase.BUFFERING, null)
+        reconnect = scope.launch {
+            delay(500L * attempt)
+            if (generation != request || !selected) return@launch
+            try {
+                val result = active.loadNetwork(source.url, PlaybackOptions(
+                    playWhenReady = wantsPlaying, startPositionMs = resumeMs))
+                acceptLoad(active, request, result)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (generation == request) reportFailure(PlaybackErrorCode.SOURCE_IO, "视频连接中断")
+            }
+        }
+        return true
+    }
+
     private fun acceptLoad(active: AndroidPlayer, request: Int, result: CommandResult) {
         if (request != generation) return
         if (result is CommandResult.Rejected) {
+            if (retryNetwork(result.failure)) return
             activeGeneration = null
             loadFailed = true
             lastPhase = PlaybackPhase.FAILED
@@ -256,6 +308,8 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
 
     /** 切歌或离开当前歌曲前释放旧会话：停止播放、断开 Surface，并作废旧会话尚未完成的打开请求。 */
     fun clearSource() {
+        reconnect?.cancel()
+        reconnect = null
         generation++
         last = null
         selected = false
