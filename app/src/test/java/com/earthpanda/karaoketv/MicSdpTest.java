@@ -10,6 +10,15 @@ public class MicSdpTest {
     private static final String LAN = "a=candidate:1 1 UDP 100 192.168.1.22 3123 typ host\r\n";
     private static final String MIX = "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=sctp-port:5000\r\n";
 
+    @Test public void ordersNeverNegotiateAudioOrLeakExtraCandidates() {
+        assertEquals(MIX, MicSdp.filter(MIX + LAN,"",true,true));
+        assertEquals(MIX + LAN, MicSdp.filter(MIX + LAN + LAN.replace(IP,"192.168.1.31"),IP,false,true));
+        assertThrows(IllegalArgumentException.class, () -> MicSdp.filter(MIX,"",true));
+        assertThrows(IllegalArgumentException.class, () -> MicSdp.filter(OFFER + MIX,"",true,true));
+        assertThrows(IllegalArgumentException.class, () -> MicSdp.filter(MIX + MIX,"",true,true));
+        assertThrows(IllegalArgumentException.class, () -> MicSdp.filter(MIX,IP,false,true));
+    }
+
     @Test public void hostedPairingOnlyExposesTheReceiversLanCandidate() {
         String external = LAN.replace(IP, "203.0.113.1");
         assertEquals(OFFER + MIX, MicSdp.filter(OFFER + external + MIX + LAN, "", true));

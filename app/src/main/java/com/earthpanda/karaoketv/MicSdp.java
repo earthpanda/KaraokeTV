@@ -3,14 +3,18 @@ package com.earthpanda.karaoketv;
 /** Only one upstream audio track and the local control channel. */
 final class MicSdp {
     static String filter(String description, String address, boolean offer) {
+        return filter(description, address, offer, false);
+    }
+
+    static String filter(String description, String address, boolean offer, boolean songs) {
         boolean audio = false, control = false, direction = false, candidate = false;
         StringBuilder out = new StringBuilder();
         for (String line : description.split("\\r?\\n")) {
             if (line.isEmpty()) continue;
             if (line.indexOf('\r') >= 0 || line.indexOf('\0') >= 0) throw new IllegalArgumentException();
             if (line.startsWith("m=")) {
-                if (!audio && line.startsWith("m=audio ")) audio = true;
-                else if (audio && !control && line.matches("m=application [0-9]+ UDP/DTLS/SCTP webrtc-datachannel"))
+                if (!songs && !audio && line.startsWith("m=audio ")) audio = true;
+                else if ((songs || audio) && !control && line.matches("m=application [0-9]+ UDP/DTLS/SCTP webrtc-datachannel"))
                     control = true;
                 else throw new IllegalArgumentException();
             }
@@ -32,7 +36,7 @@ final class MicSdp {
             out.append(line).append("\r\n");
         }
         // A phone may hide its address behind mDNS. It can still initiate checks to the TV.
-        if (!audio || !direction || (!offer && !candidate) || !control) throw new IllegalArgumentException();
+        if ((!songs && (!audio || !direction)) || (!offer && !candidate) || !control) throw new IllegalArgumentException();
         return out.toString();
     }
 }

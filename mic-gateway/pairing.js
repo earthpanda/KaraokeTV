@@ -36,8 +36,8 @@ window.hostedMic=(()=>{
 
   // Stream 0 is negotiated on both ends before the first offer. No signaling
   // requests for volume, identity, mute, heartbeats or disconnect.
-  function controls(pc,disconnected){
-    const channel=pc.createDataChannel('mix',{negotiated:true,id:0});
+  function controls(pc,disconnected,kind="mix"){
+    const channel=pc.createDataChannel(kind,{negotiated:true,id:0});
     const pending=new Map();
     let sequence=0;
     channel.onmessage=event=>{
@@ -54,7 +54,7 @@ window.hostedMic=(()=>{
       const id=String(++sequence);
       channel.send([id,path,body].join('\n'));
       if(path==='leave')return resolve('ok');
-      const timer=setTimeout(()=>finish(null),2600);
+      const timer=setTimeout(()=>finish(null),kind==="songs" && (path==="list" || path==="local") ? 21000 : kind==="songs" ? 4200 : 2600);
       function finish(value){
         clearTimeout(timer);
         pending.delete(id);

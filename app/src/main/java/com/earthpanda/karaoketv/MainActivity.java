@@ -379,7 +379,8 @@ public final class MainActivity extends Activity {
         refreshQueueActions(favoriteAdapter, song, displaced);
         toast("已排为下一首");
     }
-    private void addToQueue(CatalogStore.Song song) {
+    private void addToQueue(CatalogStore.Song song) { addToQueue(song,false); }
+    private void addToQueue(CatalogStore.Song song, boolean remote) {
         if (!queueReady) { if (queueFailed) toast("已点列表读取失败"); return; }
         if (isCurrent(song)) { toast("这首歌正在播放"); return; }
         if (songIndex(queue, song) >= 0) { toast("已在已点列表中"); return; }
@@ -389,6 +390,29 @@ public final class MainActivity extends Activity {
         boolean preparing = playingSong != null && playbackStatus == null;
         if (!preparing && !localPlayer.canContinue()) {
             playSong(song);
+            return;
+        }
+        if (remote) {
+            updateFavoriteRow(browseGrid,song);
+            localVideos.refresh();
+            if (page.equals("home") && homeQueue!=null) {
+                if (homeQueueGrid!=null && homeQueueGrid.getAdapter() instanceof SongAdapter) {
+                    SongAdapter adapter=(SongAdapter)homeQueueGrid.getAdapter();
+                    adapter.songs.add(song);
+                    adapter.notifyItemInserted(adapter.songs.size()-1);
+                    TextView count=homeQueue.findViewWithTag("home-count");
+                    if(count!=null) count.setText(adapter.songs.size()+" 首待唱");
+                } else drawHomeQueue();
+            }
+            if (drawer) {
+                if (drawerGrid!=null && drawerGrid.getAdapter() instanceof SongAdapter) {
+                    SongAdapter adapter=(SongAdapter)drawerGrid.getAdapter();
+                    adapter.songs.add(song);
+                    adapter.notifyItemInserted(adapter.songs.size()-1);
+                    TextView count=queuePanel.findViewWithTag("drawer-count");
+                    if(count!=null) count.setText("待唱  "+adapter.songs.size());
+                } else redrawQueue("q-close");
+            }
             return;
         }
         refreshSongStates();
@@ -1397,6 +1421,7 @@ public final class MainActivity extends Activity {
         label(homeQueue,"已点列表",29,WHITE,true,80,22,300,56);
         if (!waiting.isEmpty()) {
             TextView count=label(homeQueue,waiting.size()+" 首待唱",20,FOCUS_ACCENT,false,437,28,151,44);
+            count.setTag("home-count");
             count.setGravity(Gravity.CENTER);
             count.setBackground(shape(0xff2c3d4c,22));
         }
@@ -2126,7 +2151,27 @@ public final class MainActivity extends Activity {
         }
         micState="正在准备二维码…";
         updateMic();
-        micSession=new MicSession(this,(session,code,state,seats,mvVolume)->{
+        PhoneSongs songs=new PhoneSongs(localVideos.getIndex(), new PhoneSongs.Host() {
+            @Override public String add(CatalogStore.Song song) {
+                if (!activityStarted || !queueReady) return "电视暂未就绪";
+                if (isCurrent(song)) return "正在播放";
+                if (songIndex(queue,song)>=0) return "已在列表";
+                if (queue.size()>=500) return "已点列表已满";
+                addToQueue(song,true);
+                return "已点";
+            }
+            @Override public PhoneSongs.Snapshot read(int offset) {
+                PhoneSongs.Snapshot result=new PhoneSongs.Snapshot();
+                result.current=playingSong;
+                result.state=currentSongState();
+                for(CatalogStore.Song song:queue) {
+                    if(isCurrent(song)) continue;
+                    if(result.count++ >= offset && result.waiting.size()<PhoneSongs.SIZE) result.waiting.add(song);
+                }
+                return result;
+            }
+        });
+        micSession=new MicSession(this,songs,(session,code,state,seats,mvVolume)->{
             if (session != micSession) return;
             localPlayer.setMvVolume(mvVolume);
             micState=state;
@@ -2923,7 +2968,7 @@ public final class MainActivity extends Activity {
             label(layer,playingSong==null?"":playingSong.singer,20,0xffc0ced8,false,49,215,530,36);
         }
         int top=active?346:182;
-        label(layer,"待唱  "+waiting.size(),22,0xffc3d0db,true,38,top-62,540,46);
+        label(layer,"待唱  "+waiting.size(),22,0xffc3d0db,true,38,top-62,540,46).setTag("drawer-count");
         if (!queueReady && !queueFailed) loadingCard(layer, 317, 540, true);
         else if(waiting.isEmpty()) label(layer,queueFailed ? "已点列表读取失败" : "还没有待唱歌曲",21,MUTED,false,38,top,500,60);
         else {

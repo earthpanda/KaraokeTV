@@ -84,6 +84,24 @@ internal class VideoIndex(private val app: Context) : SQLiteOpenHelper(app,"loca
         }
     }
 
+    // Only search filenames. Directory names and storage identifiers stay on the TV.
+    fun phonePage(query:String, offset:Int, limit:Int):List<CatalogStore.Song> {
+        val sql = "SELECT k,duration FROM clips ORDER BY k"
+        return readableDatabase.rawQuery(if(query.isEmpty()) "$sql LIMIT $limit OFFSET $offset" else sql,null).use { c ->
+            var skip = if(query.isEmpty()) 0 else offset
+            buildList {
+                while(size < limit && c.moveToNext()) {
+                    val key=c.getString(0)
+                    val name=key.substringAfter(':').substringAfterLast('/')
+                    if(!name.contains(query,ignoreCase=true)) continue
+                    if(skip>0) { skip--; continue }
+                    val (title,artist)=VideoNames.parts(name)
+                    add(CatalogStore.Song("local",key,title,artist,"",true,"","",c.getLong(1)))
+                }
+            }
+        }
+    }
+
     private val modern get()=Build.VERSION.SDK_INT>=29
     private fun collection(drive:Drive)=if(modern) MediaStore.Video.Media.getContentUri(drive.id) else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
     private fun legacyRoot(drive:Drive) = if(drive.id=="external_primary") Environment.getExternalStorageDirectory().absolutePath+"/"

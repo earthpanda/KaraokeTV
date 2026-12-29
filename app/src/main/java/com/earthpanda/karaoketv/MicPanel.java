@@ -64,7 +64,7 @@ final class MicPanel extends FrameLayout {
         caption.setGravity(Gravity.CENTER);
         action(qrTarget, open);
         qrTarget.setOnFocusChangeListener((v,f)->v.setBackground(f ? surface(0xff304554,16,true) : null));
-        label(this, "手机麦克风", large ? 36 : 28, TEXT, true, x, large ? 29 : 14, space - 180, large ? 55 : 46);
+        label(this, "手机点歌 · 麦克风", large ? 36 : 28, TEXT, true, x, large ? 29 : 14, space - 180, large ? 55 : 46);
         count = label(this, "", large ? 23 : 19, BLUE, true, x + space - (large ? 183 : 148),
                 large ? 34 : 18, large ? 183 : 148, large ? 45 : 37);
         count.setGravity(Gravity.CENTER);
@@ -83,8 +83,8 @@ final class MicPanel extends FrameLayout {
         FrameLayout guide = new FrameLayout(context);
         guide.setBackground(surface(0xff222e37, 16, false));
         place(this, guide, 33, 447, 1154, 185);
-        label(guide,"扫码开麦",24,BLUE,true,26,16,212,44);
-        label(guide,configured ? "用手机相机扫码，点「开启麦克风」并允许使用。无需安装证书。"
+        label(guide,"扫码点歌",24,BLUE,true,26,16,212,44);
+        label(guide,configured ? "扫码后可点歌，切到麦克风页再授权开麦。"
                 : "此版本尚未接入配对服务，暂时无法扫码。电视点歌和播放不受影响。",22,TEXT,false,246,16,890,44);
         label(guide,"网络要求",24,BLUE,true,26,70,212,44);
         label(guide,"扫码和重连需要联网。手机与电视需在同一局域网，人声直接传到电视。",22,TEXT,false,246,70,890,44);
@@ -120,8 +120,8 @@ final class MicPanel extends FrameLayout {
         hint.setText(!configured ? UNCONFIGURED : preparing ? "" : !ready ? (state.isEmpty() ? "点击左侧开启手机扫码连接" : state)
                 : occupied == tiles.length ? "麦位已满，可选中麦位移除手机"
                 : occupied > 0 ? "同一 Wi-Fi 下扫码加入，选中麦位可移除"
-                : large ? "同一 Wi-Fi 下扫码，打开网页后点「开启麦克风」并允许使用"
-                : "同一 Wi-Fi 下扫码开麦，首次连接请点左侧查看帮助");
+                : large ? "同一 Wi-Fi 下扫码点歌，开麦时才需授权录音"
+                : "同一 Wi-Fi 下扫码点歌或开麦");
     }
 
     boolean focusFirstPhone() {

@@ -48,6 +48,8 @@ final class MicSession {
 
     private final Context context;
     private final Listener listener;
+    private final PhoneSongs songs;
+    private final Map<String, Call> guests = new LinkedHashMap<>();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private volatile boolean closed;
@@ -65,7 +67,8 @@ final class MicSession {
     private long networkLostAt;
     private int lastMvVolume = -1;
 
-    MicSession(Context context, Listener listener) {
+    MicSession(Context context, PhoneSongs songs, Listener listener) {
+        this.songs = songs;
         this.context = context.getApplicationContext();
         this.listener = listener;
     }
@@ -148,6 +151,9 @@ final class MicSession {
                 return;
             }
         }
+        for (Call guest : new ArrayList<>(guests.values())) {
+            if (now - guest.lastSeen > 16000) drop(guest, "");
+        }
         for (Call call : new ArrayList<>(calls.values())) {
             if (SystemClock.elapsedRealtime() - call.lastSeen > 9000) drop(call,"手机已断开，可重新连接");
             else if (call.connected) call.stats();
@@ -166,6 +172,9 @@ final class MicSession {
         if (relay != null) { relay.close(); relay = null; }
         for (Call call : calls.values()) call.dispose();
         calls.clear();
+        for (Call guest : guests.values()) guest.dispose();
+        guests.clear();
+        songs.close();
         if (factory != null) { factory.dispose(); factory = null; }
         qr = null;
     }
@@ -186,6 +195,20 @@ final class MicSession {
         return worker.submit(() -> {
             if (closed || relay == null) return null;
             if (roster.blocked(client)) return "removed";
+            if ("/songs".equals(path)) {
+                if (guests.size() >= 6 || guests.containsKey(client)) return null;
+                String offer = MicSdp.filter(body, "", true, true);
+                Call guest = new Call(client);
+                guest.orders = songs.new Guest();
+                guests.put(client, guest);
+                try {
+                    if (factory == null) createFactory();
+                    return guest.answer(offer);
+                } catch (Exception | LinkageError e) {
+                    drop(guest, "");
+                    throw new IOException();
+                }
+            }
             if ("/ready".equals(path)) return calls.size() < MicRoster.CAPACITY
                     ? tuning.encode() : null;
             if ("/join".equals(path) || "/rejoin".equals(path)) {
@@ -304,6 +327,13 @@ final class MicSession {
     }
 
     private void drop(Call call, String message, boolean kick) {
+        if (call.orders != null) {
+            if (guests.get(call.id) == call) {
+                guests.remove(call.id);
+                call.dispose();
+            }
+            return;
+        }
         if (calls.get(call.id) != call) return;
         calls.remove(call.id);
         MicRoster.Seat notice = roster.leave(call.id, kick);
@@ -329,6 +359,7 @@ final class MicSession {
         boolean connected, muted, hasLevel, reconnecting;
         int volume;
 
+        PhoneSongs.Guest orders;
         Call(String id) { this.id = id; }
 
         String answer(String offer) throws Exception {
@@ -343,7 +374,7 @@ final class MicSession {
             DataChannel.Init options = new DataChannel.Init();
             options.negotiated = true;
             options.id = 0;
-            channel = peer.createDataChannel("mix", options);
+            channel = peer.createDataChannel(orders == null ? "mix" : "songs", options);
             if (channel == null) throw new IOException();
             channel.registerObserver(this);
             SdpResult incoming = new SdpResult();
@@ -352,7 +383,7 @@ final class MicSession {
             for (RtpReceiver receiver : peer.getReceivers()) {
                 if (receiver.track() instanceof AudioTrack) track = (AudioTrack) receiver.track();
             }
-            if (track == null) throw new IOException();
+            if (orders == null && track == null) throw new IOException();
             applyVolume();
             SdpResult answer = new SdpResult();
             peer.createAnswer(answer, new MediaConstraints());
@@ -364,7 +395,7 @@ final class MicSession {
             String sdp = peer.getLocalDescription().description;
             if (!sdp.contains("a=candidate:")) sdp += candidates;
             if (!sdp.contains("a=candidate:")) throw new IOException("No local ICE candidate");
-            return MicSdp.filter(sdp, address.getAddress().getHostAddress(), false);
+            return MicSdp.filter(sdp, address.getAddress().getHostAddress(), false, orders != null);
         }
 
         @Override public void onBufferedAmountChange(long previous) {}
@@ -374,7 +405,19 @@ final class MicSession {
             // Native memory is valid only until this callback returns.
             String text = StandardCharsets.UTF_8.decode(message.data).toString();
             execute(() -> {
-                if (closed || calls.get(id) != this || channel == null) return;
+                if (closed || channel == null) return;
+                if (orders != null) {
+                    if (guests.get(id) != this) return;
+                    lastSeen = SystemClock.elapsedRealtime();
+                    if (text.equals("bye")) { drop(this, ""); return; }
+                    orders.receive(text, reply -> execute(() -> {
+                        if (!closed && guests.get(id) == this && channel != null &&
+                                channel.state() == DataChannel.State.OPEN && channel.bufferedAmount() < 32768)
+                            channel.send(new DataChannel.Buffer(ByteBuffer.wrap(reply), false));
+                    }));
+                    return;
+                }
+                if (calls.get(id) != this) return;
                 String[] parts = text.split("\n", 3);
                 if (parts.length != 3 || !parts[0].matches("[0-9]{1,10}")) return;
                 try {
@@ -402,6 +445,7 @@ final class MicSession {
             return (lastAudio > 0 && now - lastAudio < 6500) || (connected && now - connectedAt < 6500);
         }
         void dispose() {
+            if (orders != null) orders.close();
             if (channel != null) {
                 channel.unregisterObserver();
                 channel.dispose();
@@ -434,6 +478,11 @@ final class MicSession {
         }
         @Override public void onConnectionChange(PeerConnection.PeerConnectionState state) {
             execute(() -> {
+                if (orders != null) {
+                    if (state == PeerConnection.PeerConnectionState.FAILED || state == PeerConnection.PeerConnectionState.CLOSED)
+                        drop(this, "");
+                    return;
+                }
                 if (calls.get(id) != this) return;
                 connected = state == PeerConnection.PeerConnectionState.CONNECTED;
                 if (connected) connectedAt = SystemClock.elapsedRealtime();

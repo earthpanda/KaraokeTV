@@ -67,7 +67,7 @@ final class MicPairing {
         String[] parts = new String(clear, UTF_8).split("\n", 3);
         String reply;
         if (parts.length != 3 || !ID.matcher(parts[1]).matches() || clear.length > 16448
-                || !("ready".equals(parts[0]) || "join".equals(parts[0]) || "rejoin".equals(parts[0]))) {
+                || !("songs".equals(parts[0]) || "ready".equals(parts[0]) || "join".equals(parts[0]) || "rejoin".equals(parts[0]))) {
             reply = "400\n";
         } else {
             try {
