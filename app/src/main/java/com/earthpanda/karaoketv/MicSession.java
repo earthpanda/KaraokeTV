@@ -40,7 +40,7 @@ import livekit.org.webrtc.audio.JavaAudioDeviceModule;
 /** One foreground session. Native peer calls and teardown are serialized off the UI thread. */
 final class MicSession {
     interface Listener {
-        void changed(MicSession source, Bitmap code, String host, String state, boolean paired);
+        void changed(MicSession source, Bitmap code, String host, String state, boolean paired, int mvVolume);
     }
 
     private final Context context;
@@ -55,6 +55,8 @@ final class MicSession {
     private static final int MAX_PHONES = 4;
     private final Map<String, Call> calls = new LinkedHashMap<>();
     private String lastState;
+    private int mvVolume = 35;
+    private int lastMvVolume = -1;
 
     MicSession(Context context, Listener listener) {
         this.context = context.getApplicationContext();
@@ -94,12 +96,23 @@ final class MicSession {
     }
 
     private void publish(String state) {
-        if (state.equals(lastState)) return;
+        // All phones share one MV. Its level depends on whether anyone is singing,
+        // never on the number of phones or which one last sent a heartbeat.
+        int level = 100;
+        for (Call call : calls.values()) {
+            if (call.connected && !call.muted && call.volume > 0 && call.hasAudioOrStarting()) {
+                level = mvVolume;
+                break;
+            }
+        }
+        if (state.equals(lastState) && level == lastMvVolume) return;
         lastState = state;
+        lastMvVolume = level;
+        final int gain = level;
         Bitmap image = qr;
         String host = image == null ? "" : server.authority();
         boolean paired = !calls.isEmpty();
-        ui.post(() -> { if (!closed) listener.changed(this, image, host, state, paired); });
+        ui.post(() -> { if (!closed) listener.changed(this, image, host, state, paired, gain); });
     }
 
     private void check() {
@@ -164,16 +177,25 @@ final class MicSession {
             if (call == null || !ip.equals(call.ip)) return null;
             if ("/leave".equals(path)) {
                 drop(call,"手机已断开，可重新连接");
-            } else if ("/pulse".equals(path)) {
+            } else if ("/pulse".equals(path) || "/mix".equals(path)) {
+                boolean mix = "/mix".equals(path);
+                String[] levels = body.split(":", -1);
+                boolean muted = "muted".equals(levels[0]);
+                int voice = muted ? 0 : percent(levels[0]);
+                if (mix && levels.length == 2) mvVolume = percent(levels[1]);
                 call.lastSeen = SystemClock.elapsedRealtime();
-                call.muted = "muted".equals(body);
-                if (!call.muted) call.volume = Math.max(0, Math.min(100, Integer.parseInt(body)));
+                call.muted = muted;
+                call.volume = voice;
                 call.applyVolume();
                 status();
-                return Long.toString(call.received);
+                return mix ? call.received + ":" + mvVolume : Long.toString(call.received);
             } else return null;
             return "ok";
         }).get(10, TimeUnit.SECONDS);
+    }
+
+    private static int percent(String value) {
+        return Math.max(0, Math.min(100, Integer.parseInt(value)));
     }
 
     private void createFactory() {
@@ -229,7 +251,7 @@ final class MicSession {
         final CompletableFuture<Void> gathered = new CompletableFuture<>();
         final StringBuffer candidates = new StringBuffer();
         long lastSeen = SystemClock.elapsedRealtime();
-        long received, lastAudio;
+        long received, lastAudio, connectedAt;
         PeerConnection peer;
         AudioTrack track;
         boolean connected, muted;
@@ -268,6 +290,9 @@ final class MicSession {
 
         void applyVolume() { if (track != null) track.setVolume(muted ? 0 : volume / 100.0); }
         boolean receiving() { return received > 0 && SystemClock.elapsedRealtime() - lastAudio < 6500; }
+        boolean hasAudioOrStarting() {
+            return receiving() || SystemClock.elapsedRealtime() - connectedAt < 6500;
+        }
         void dispose() {
             if (peer != null) peer.dispose();
             peer = null;
@@ -298,6 +323,7 @@ final class MicSession {
             execute(() -> {
                 if (calls.get(id) != this) return;
                 connected = state == PeerConnection.PeerConnectionState.CONNECTED;
+                if (connected) connectedAt = SystemClock.elapsedRealtime();
                 if (state == PeerConnection.PeerConnectionState.FAILED || state == PeerConnection.PeerConnectionState.CLOSED)
                     drop(this,"手机已断开，可重新连接");
                 else status();

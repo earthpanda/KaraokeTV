@@ -626,8 +626,9 @@ public final class MainActivity extends Activity {
         stopMic();
         micState="正在准备二维码…";
         updateMic();
-        micSession=new MicSession(this,(session,code,host,state,paired)->{
+        micSession=new MicSession(this,(session,code,host,state,paired,mvVolume)->{
             if (session != micSession) return;
+            localPlayer.setMvVolume(mvVolume);
             micState=state;
             micCode=code;
             micAddress=host;
@@ -651,6 +652,7 @@ public final class MainActivity extends Activity {
 
     private void stopMic() {
         if (micSession!=null) micSession.close();
+        localPlayer.setMvVolume(100);
         micSession=null;
         micPaired=false;
         micCode=null;

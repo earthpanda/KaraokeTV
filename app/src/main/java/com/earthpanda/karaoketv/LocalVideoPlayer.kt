@@ -15,8 +15,10 @@ import com.ai.playback.SeekMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -43,6 +45,9 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var player: AndroidPlayer? = null
+    private var mvTarget = 1.0
+    private var mvGain = 1.0
+    private var volumeFade: Job? = null
     private var holder: SurfaceHolder? = null
     private var last: Source? = null
     private var selected = false
@@ -64,6 +69,28 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
     fun isPreparing(): Boolean = selected && !loadFailed && activeGeneration == null
     fun positionMs(): Long = currentSnapshot?.positionMs ?: 0L
     fun durationMs(): Long = currentSnapshot?.durationMs ?: 0L
+
+    /** 只调节 MV 播放器。开麦时快速压低，最后一路静音或离开后缓慢恢复。 */
+    fun setMvVolume(percent: Int) {
+        val target = percent.coerceIn(0, 100) / 100.0
+        if (target == mvTarget) return
+        mvTarget = target
+        volumeFade?.cancel()
+        val active = player ?: return
+        val from = mvGain
+        val steps = if (target > from) 16 else 6
+        volumeFade = scope.launch {
+            for (step in 1..steps) {
+                val next = if (step == steps) target else from + (target - from) * step / steps
+                if (active.setVolume(next) is CommandResult.Rejected) {
+                    events.onNotice("MV 音量调整失败")
+                    return@launch
+                }
+                mvGain = next
+                if (step < steps) delay(20)
+            }
+        }
+    }
 
     fun attach(view: SurfaceView) {
         val current = view.holder
@@ -89,6 +116,7 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
         }
         if (request != generation) { created.close(); return null }
         player = created
+        if (mvTarget != 1.0 && created.setVolume(mvTarget) !is CommandResult.Rejected) mvGain = mvTarget
         holder?.surface?.takeIf { it.isValid }?.let(created::setSurface)
         scope.launch { created.state.collect { onSnapshot(it) } }
         return created

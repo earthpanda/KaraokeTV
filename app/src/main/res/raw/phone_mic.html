@@ -33,11 +33,31 @@ output{color:#a3d9ef;font-variant-numeric:tabular-nums}
 input{width:100%;accent-color:#91ceef;margin:10px 0 0;height:36px}
 #end{width:100%;padding:14px;margin:16px 0 0;border-radius:15px;background:#29323c}
 footer{color:#97aaba;font-size:13px;margin-top:21px}
-@media(max-height:760px){
+@media(max-height:840px){
  main{padding-top:16px;padding-bottom:16px}
  h1{margin-top:24px}
  #mic{width:clamp(136px,24vh,175px);margin:20px auto 32px}
  footer{margin-top:16px;font-size:12px}
+}
+body[data-mode] h1{margin-top:18px}
+body[data-mode] #mic{width:clamp(128px,22vh,174px);margin:14px auto 28px}
+body[data-mode] section{padding:12px 20px 7px}
+body[data-mode] input{margin:1px 0 4px;height:31px}
+body[data-mode] footer{margin-top:10px}
+body[data-mode] #end{margin-top:12px;padding:12px}
+#mix[hidden]{display:none}
+.line small{color:#adbfcc;margin-left:7px;font-weight:400;font-size:12px}
+.modes{display:flex;background:#0f1922;border-radius:12px;padding:3px}
+.modes button{padding:6px 17px;background:none;border-radius:9px;font-size:14px;color:#adbfcc}
+.modes [aria-pressed=true]{background:#a6dff2;color:#102935;font-weight:650}
+#effects{border-top:1px solid #ffffff16;padding-top:10px;margin:0 0 6px}
+#room.off{opacity:.45}
+@media(max-height:760px){
+ body[data-mode] main{padding:12px 20px}
+ body[data-mode] h1{font-size:22px;margin-top:7px}
+ body[data-mode] #note{margin-top:2px;min-height:1.5em}
+ body[data-mode] #mic{width:clamp(108px,18vh,138px);font-size:18px;gap:4px;margin:22px auto 24px}
+ body[data-mode] footer{margin-top:8px}
 }
 </style>
 </head>
@@ -52,8 +72,22 @@ footer{color:#97aaba;font-size:13px;margin-top:21px}
 <span id="action">开麦</span>
 </button>
 <section>
-<div class="line"><label for="volume">人声音量</label><output id="amount" for="volume">30%</output></div>
-<input type="range" id="volume" min="0" max="100" value="30" step="1">
+<div class="line"><label for="volume">人声音量<small>本机</small></label><output id="amount" for="volume">75%</output></div>
+<input type="range" id="volume" min="0" max="100" value="75" step="1">
+<div id="mix" hidden>
+<div class="line"><label for="mv">MV 音量<small>开麦时共享</small></label><output id="mvAmount" for="mv">35%</output></div>
+<input type="range" id="mv" min="0" max="100" value="35" step="1">
+<div id="effects" class="line">人声音效
+  <div class="modes" role="group" aria-label="本机人声音效">
+    <button id="plain" aria-pressed="false">原声</button>
+    <button id="sing" aria-pressed="true">K 歌</button>
+  </div>
+</div>
+<div id="room">
+<div class="line"><label for="reverb">混响<small>本机</small></label><output id="reverbAmount" for="reverb">20%</output></div>
+<input type="range" id="reverb" min="0" max="100" value="20" step="1">
+</div>
+</div>
 </section>
 <button id="end" hidden>断开连接</button>
 <footer>请保持页面在前台 · 仅在局域网传声，不保存录音</footer>
@@ -63,6 +97,119 @@ footer{color:#97aaba;font-size:13px;margin-top:21px}
 const el=id=>document.getElementById(id);
 const [key,level]=location.hash.slice(1).split(':');
 let session=null;
+let preferSing=true;
+
+// Only the phone's outgoing voice goes through this graph. Never monitor it on the phone.
+function vocalChain(ctx,input,output,amount){
+  function filter(type,hz){
+    const node=ctx.createBiquadFilter();
+    node.type=type;
+    node.frequency.value=hz;
+    return node;
+  }
+  const lowCut=filter('highpass',80);
+  const presence=filter('peaking',2800);
+  presence.gain.value=1.8;
+  presence.Q.value=.85;
+  const comp=ctx.createDynamicsCompressor();
+  comp.threshold.value=-19;
+  comp.knee.value=14;
+  comp.ratio.value=2.2;
+  comp.attack.value=.008;
+  comp.release.value=.16;
+  const direct=ctx.createGain();
+  direct.gain.value=.78;
+  input.connect(lowCut).connect(presence).connect(comp).connect(direct);
+
+  // A short, diffuse mono room. Keep the first 20 ms free of reflections for diction.
+  const rate=ctx.sampleRate;
+  const impulse=ctx.createBuffer(1,Math.ceil(rate*.88),rate);
+  const data=impulse.getChannelData(0);
+  const gap=Math.round(rate*.020);
+  let seed=13,energy=0;
+  for(let i=gap;i<data.length;i++){
+    seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+    const t=(i-gap)/rate;
+    data[i]=(seed/2147483648-1)*Math.min(t/.009,1)*Math.exp(-8.4*t);
+    energy+=data[i]*data[i];
+  }
+  const norm=1/Math.sqrt(energy);
+  for(let i=gap;i<data.length;i++)data[i]*=norm;
+  const room=ctx.createConvolver();
+  room.normalize=false;
+  room.buffer=impulse;
+  const wet=ctx.createGain();
+  wet.gain.value=amount/100;
+  direct.connect(filter('highpass',180)).connect(filter('lowpass',5400)).connect(room).connect(wet);
+
+  // Preserve quiet samples, soften peaks when voice and reflections sum.
+  const limit=ctx.createWaveShaper();
+  const curve=new Float32Array(2049);
+  for(let i=0;i<curve.length;i++){
+    const x=i/1024-1;
+    curve[i]=Math.abs(x)<.80?x:Math.sign(x)*(.80+.18*Math.tanh((Math.abs(x)-.80)/.18));
+  }
+  limit.curve=curve;
+  direct.connect(limit);
+  wet.connect(limit);
+  limit.connect(output);
+  return wet;
+}
+function closeEffects(s){
+  if(s.fxTrack)s.fxTrack.stop();
+  if(s.ctx){
+    s.ctx.onstatechange=null;
+    s.ctx.close().catch(()=>{});
+  }
+  s.ctx=s.fxTrack=s.wet=null;
+}
+function showEffects(s){
+  const on=!!s.fxTrack;
+  el('plain').setAttribute('aria-pressed',String(!on));
+  el('sing').setAttribute('aria-pressed',String(on));
+  el('room').classList.toggle('off',!on);
+  el('reverb').disabled=!on;
+  el('reverbAmount').textContent=on?el('reverb').value+'%':'已关';
+}
+async function setEffects(s,on){
+  if(session!==s || s.switching)return;
+  s.switching=true;
+  s.fxError=false;
+  try{
+    if(on && !s.fxTrack){
+      const ctx=s.ctx=new AudioContext({latencyHint:'interactive'});
+      if(ctx.state!=='running'){
+        await Promise.race([ctx.resume(),new Promise(r=>setTimeout(r,300))]);
+        if(session!==s)return;
+        if(ctx.state!=='running')throw new Error();
+      }
+      const out=ctx.createMediaStreamDestination();
+      out.channelCount=1;
+      s.fxTrack=out.stream.getAudioTracks()[0];
+      s.fxTrack.enabled=s.track.enabled;
+      s.wet=vocalChain(ctx,ctx.createMediaStreamSource(s.stream),out,el('reverb').value);
+      await s.sender.replaceTrack(s.fxTrack);
+      ctx.onstatechange=()=>{
+        if(session===s && s.ctx===ctx && ctx.state!=='running')setEffects(s,false);
+      };
+    }else if(!on && s.fxTrack){
+      await s.sender.replaceTrack(s.track);
+      closeEffects(s);
+    }
+  }catch(e){
+    if(session!==s)return;
+    // Unsupported or suspended Web Audio must not prevent the original mic from working.
+    if(s.sender.track!==s.track)await s.sender.replaceTrack(s.track).catch(()=>reset('请重新开麦'));
+    closeEffects(s);
+    s.fxError=true;
+  }finally{
+    s.switching=false;
+    if(session===s){
+      showEffects(s);
+      if(s.heartbeat)display(s);
+    }
+  }
+}
 function show(mode,status,note,action){
   document.body.dataset.mode=mode;
   el('state').textContent=status;
@@ -70,6 +217,7 @@ function show(mode,status,note,action){
   el('action').textContent=action;
   el('mic').disabled=mode==='waiting';
   el('end').hidden=!session;
+  el('mix').hidden=!(session && session.heartbeat);
 }
 function reset(note){
   const s=session;
@@ -79,6 +227,7 @@ function reset(note){
     clearTimeout(s.timeout);
     clearTimeout(s.lost);
     clearTimeout(s.slider);
+    closeEffects(s);
     if(s.stream) s.stream.getTracks().forEach(t=>t.stop());
     if(s.peer) s.peer.close();
     if(s.joining) post(s,'leave','',true).catch(()=>{});
@@ -102,6 +251,7 @@ function display(s){
   let note='正在向电视传声，轻点可静音';
   if(!s.received)note='正在等待电视接收声音';
   if(s.stale>=3)note='电视暂未收到声音，请检查 Wi-Fi';
+  if(s.fxError && s.received && s.stale<3)note='音效暂不可用，已用原声，可轻点「K 歌」重试';
   if(el('volume').value==='0')note='人声音量为零，请向右拖动滑块';
   if(silent)note='轻点继续传声';
   show(silent?'muted':'live',silent?'已静音':'已连接',note,silent?'取消静音':'静音');
@@ -111,8 +261,15 @@ async function pulse(s){
   if(s.busy){s.pending=true;return;}
   s.busy=true;
   try{
-    const count=Number(await post(s,'pulse',s.track.enabled?el('volume').value:'muted'));
+    const voice=s.track.enabled?el('volume').value:'muted';
+    const change=s.mvChange;
+    s.mvChange=null;
+    const [count,mv]=(await post(s,'mix',change==null?voice:voice+':'+change)).split(':').map(Number);
     if(session!==s)return;
+    if(s.mvChange==null && !s.dragging && Number.isFinite(mv)){
+      el('mv').value=mv;
+      el('mvAmount').textContent=mv+'%';
+    }
     s.stale=count===s.received?s.stale+1:0;
     s.received=count;
     if(s.peer.connectionState==='connected')display(s);
@@ -144,7 +301,9 @@ async function start(){
     s.track.onended=()=>{if(session===s)reset('麦克风已停止，请重新开麦');};
     show('waiting','连接中','正在连接电视','连接中');
     const pc=s.peer=new RTCPeerConnection({iceServers:[]});
-    pc.addTransceiver(s.track,{direction:'sendonly',streams:[stream]});
+    s.sender=pc.addTransceiver(s.track,{direction:'sendonly',streams:[stream]}).sender;
+    await setEffects(s,preferSing);
+    if(session!==s)return;
     s.timeout=setTimeout(()=>{if(session===s)reset('连接超时，请检查手机和电视是否在同一局域网');},14000);
     pc.onconnectionstatechange=async()=>{
       if(session!==s)return;
@@ -182,8 +341,16 @@ async function start(){
 el('mic').onclick=()=>{
   if(!session)return start();
   session.track.enabled=!session.track.enabled;
+  if(session.fxTrack)session.fxTrack.enabled=session.track.enabled;
   display(session);
   pulse(session);
+};
+el('plain').onclick=()=>{if(session)setEffects(session,preferSing=false);};
+el('sing').onclick=()=>{if(session)setEffects(session,preferSing=true);};
+el('reverb').oninput=()=>{
+  const amount=el('reverb').value;
+  el('reverbAmount').textContent=amount+'%';
+  if(session && session.wet)session.wet.gain.setTargetAtTime(amount/100,session.ctx.currentTime,.015);
 };
 el('volume').oninput=()=>{
   el('amount').textContent=el('volume').value+'%';
@@ -192,6 +359,18 @@ el('volume').oninput=()=>{
   if(s.peer.connectionState==='connected')display(s);
   clearTimeout(s.slider);
   s.slider=setTimeout(()=>pulse(s),70);
+};
+el('mv').oninput=()=>{
+  const s=session;
+  if(!s || !s.heartbeat)return;
+  s.mvChange=el('mv').value;
+  el('mvAmount').textContent=s.mvChange+'%';
+  clearTimeout(s.slider);
+  s.slider=setTimeout(()=>pulse(s),70);
+};
+el('mv').onpointerdown=()=>{if(session)session.dragging=true;};
+el('mv').onlostpointercapture=el('mv').onpointercancel=el('mv').onpointerup=()=>{
+  if(session)session.dragging=false;
 };
 el('end').onclick=()=>reset('已断开，轻点可再次连接');
 window.addEventListener('pagehide',()=>reset('已停止传声，轻点可再次连接'));
