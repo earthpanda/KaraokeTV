@@ -26,6 +26,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceView;
+import android.view.WindowManager;
 import android.view.View;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.EditorInfo;
@@ -41,8 +42,8 @@ import com.ai.playback.PlaybackFailure;
 import com.ai.playback.PlaybackPhase;
 import androidx.annotation.NonNull;
 import androidx.leanback.widget.VerticalGridView;
-import androidx.recyclerview.widget.RecyclerView;
 import androidx.leanback.widget.HorizontalGridView;
+import androidx.recyclerview.widget.RecyclerView;
 import android.util.LruCache;
 
 import java.io.FileNotFoundException;
@@ -91,8 +92,8 @@ public final class MainActivity extends Activity {
     private boolean queueReady = false;
     private boolean favoritesReady = false;
     private LocalVideoPlayer localPlayer;
-    private FrameLayout root;
     private LocalVideos localVideos;
+    private FrameLayout root;
     private SurfaceView playbackSurface;
     private long exitDeadline;
     private Toast exitPrompt;
@@ -230,8 +231,8 @@ public final class MainActivity extends Activity {
             @Override public void onPhase(PlaybackPhase phase, PlaybackFailure failure) { handlePlayerPhase(phase, failure); }
             @Override public void onAudioTracks(int count, int selectedIndex) { handleAudioTracks(count, selectedIndex); }
         });
-        setContentView(root);
         localVideos = new LocalVideos(this);
+        setContentView(root);
         final SharedPreferences legacyPrefs = getPreferences(MODE_PRIVATE);
         io.execute(() -> { try { catalog.migrateLegacyVideos(legacyPrefs); } catch (Exception ignored) { } });
         restoreQueue();
@@ -276,8 +277,8 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     queue.clear(); queue.addAll(restored); queueReady = true;
-                    if (browseAdapter != null) browseAdapter.notifyDataSetChanged();
                     localVideos.refresh();
+                    if (browseAdapter != null) browseAdapter.notifyDataSetChanged();
                     if (favoriteAdapter != null) favoriteAdapter.notifyDataSetChanged();
                     if (page.equals("home") && homeQueue != null) drawHomeQueue();
                     if (drawer) redrawQueue("q-first");
@@ -313,8 +314,8 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     favorites.clear(); favorites.addAll(restored); favoritesReady = true;
-                    updateHomeActions();
                     localVideos.refresh();
+                    updateHomeActions();
                     if (browseAdapter != null) browseAdapter.notifyDataSetChanged();
                     if (page.equals("my")) render("nav-my");
                 });
@@ -349,8 +350,8 @@ public final class MainActivity extends Activity {
         return -1;
     }
     private void refreshSongStates() {
-        if (browseAdapter != null) browseAdapter.notifyDataSetChanged();
         localVideos.refresh();
+        if (browseAdapter != null) browseAdapter.notifyDataSetChanged();
         if (drawer) {
             if (page.equals("home") && homeQueue != null) drawHomeQueue();
             redrawQueue("q-first");
@@ -450,8 +451,8 @@ public final class MainActivity extends Activity {
         if (index >= 0) favorites.remove(index); else favorites.add(song);
         persistFavorites();
         updateHomeActions();
-        updateFavoriteRow(browseGrid,song);
         localVideos.refresh();
+        updateFavoriteRow(browseGrid,song);
         updateFavoriteRow(homeQueueGrid,song);
         updateFavoriteRow(drawerGrid,song);
         if (page.equals("my")) {
@@ -1118,13 +1119,13 @@ public final class MainActivity extends Activity {
         }
     }
     private void render(String wanted) {
-        if (!page.equals("home")) resetExitPrompt();
         localVideos.detach();
+        if (!page.equals("home")) resetExitPrompt();
         if (pendingSidebarTab != null) { uiHandler.removeCallbacks(pendingSidebarTab); pendingSidebarTab = null; }
         cancelRecommendSwitch();
         if (pendingSearchTab != null) { uiHandler.removeCallbacks(pendingSearchTab); pendingSearchTab = null; }
-        homeMics = null;
         recommendTabs=null; recommendPanel=null;
+        homeMics = null;
         resultsLoading = playbackLoading = null;
         preparePlaybackSurface(true); desiredFocus = null; searchInput=null;searchResults=null;
         browseGrid=null; browseAdapter=null; artistGrid=null; searchArtistGrid=null; favoriteGrid=null; favoriteAdapter=null; browseStatusView=null; browseRetry=null; homeQueue=null; homeQueueGrid=null; homeStatus=null;
@@ -1138,8 +1139,8 @@ public final class MainActivity extends Activity {
                 case "recommend": recommend(wanted); break;
                 case "artist": artistSongs(wanted); break;
                 case "detail": detail(wanted); break;
-                case "my": my(wanted); break;
                 case "local": add(root,localVideos.create(scale),335,0,1524,1080); break;
+                case "my": my(wanted); break;
                 case "settings": settings(wanted); break;
                 default: home(wanted); break;
             }
@@ -1231,8 +1232,8 @@ public final class MainActivity extends Activity {
             case "search": target = searchInput; break;
             case "recommend": target = recommendTabs; break;
             case "artist": if (focusSongGrid(browseGrid)) return; target = browseRetry; break;
-            case "my": if (focusSongGrid(favoriteGrid)) return; break;
             case "local": localVideos.focus(); return;
+            case "my": if (focusSongGrid(favoriteGrid)) return; break;
             case "settings": target = root.findViewWithTag("setting-0"); break;
             case "home":
                 target = root.findViewWithTag("home-search");
@@ -1524,8 +1525,8 @@ public final class MainActivity extends Activity {
         if (browseLoading || !browseHasMore) return;
         final int generation = queryGeneration, requestedPage = browseNextPage;
         final String requestedQuery = browseQuery, requestedScreen = page;
-        browseContinue = false;
         final int rankId = requestedScreen.equals("recommend") ? ChartTab.ALL[recommendIndex].id : 0;
+        browseContinue = false;
         browseLoading = true; browseMessage = ""; updateBrowseStatus();
         io.execute(() -> {
             if (generation != queryGeneration) return;
@@ -1694,8 +1695,8 @@ public final class MainActivity extends Activity {
             browsePanel(recommendPanel,1550,805,wanted);
         }
     }
-    private void focusRecommendList() {
 
+    private void focusRecommendList() {
         if (recommendIndex == 1) {
             if (artistGrid != null) artistGrid.requestFocus();
         } else if (!focusSongGrid(browseGrid)) {
@@ -2330,7 +2331,7 @@ public final class MainActivity extends Activity {
         resolvingSongKey = null;
         final SongMedia media = mediaFor(song);
         loadLyrics(song);
-        localPlayer.clearSource();           // 先释放旧播放会话与画面
+        clearPlaybackSource();
         playingMedia = media;
 
         if ("local".equals(song.source)) {
@@ -2760,9 +2761,20 @@ public final class MainActivity extends Activity {
         if (browseGrid != null && browseAdapter != null) browseAdapter.updateVisiblePlayback(browseGrid);
         if (favoriteGrid != null && favoriteAdapter != null) favoriteAdapter.updateVisiblePlayback(favoriteGrid);
     }
+    private void keepScreenOnForPlayback(boolean active) {
+        int flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+        if (active && activityStarted && !isFinishing()) getWindow().addFlags(flag);
+        else getWindow().clearFlags(flag);
+    }
+    private void clearPlaybackSource() {
+        localPlayer.clearSource();
+        keepScreenOnForPlayback(false);
+    }
     /** SDK 真实播放阶段回调：只有收到这些阶段才认为页面状态发生变化。 */
     private void handlePlayerPhase(PlaybackPhase phase, PlaybackFailure failure) {
         if (isFinishing() || phase == null) return;
+        keepScreenOnForPlayback(phase == PlaybackPhase.PLAYING || phase == PlaybackPhase.BUFFERING
+                || phase == PlaybackPhase.PREPARING);
         switch (phase) {
             case PREPARING: playbackStatus = null; break;
             case BUFFERING: playbackStatus = null; break;
@@ -2968,7 +2980,7 @@ public final class MainActivity extends Activity {
             } else {
                 playingSong=null;playingMedia=null;
                 mediaGeneration++;
-                localPlayer.clearSource();
+                clearPlaybackSource();
                 playbackStatus = null;
                 localPlayer.openDocument(uri);
                 refreshPlaybackPresentation();
@@ -3103,7 +3115,7 @@ public final class MainActivity extends Activity {
         if (playingSong==null || !playingSong.source.equals("local")) return;
         if (mounted.stream().anyMatch(v -> playingSong.sourceId.startsWith(v+":"))) return;
         int token=++mediaGeneration;
-        localPlayer.clearSource();
+        clearPlaybackSource();
         playbackStatus="存储设备已断开";
         toast(playbackStatus);
         refreshPlaybackPresentation();
@@ -3117,7 +3129,7 @@ public final class MainActivity extends Activity {
         mediaCache.keySet().removeIf(k -> k.startsWith(prefix));
         if (playingSong!=null && playingSong.key().startsWith(prefix)) {
             mediaGeneration++;
-            localPlayer.clearSource();
+            clearPlaybackSource();
             playingSong=null;
             playingMedia=null;
             playbackStatus=null;
@@ -3272,11 +3284,13 @@ public final class MainActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         activityStarted=true;
+        keepScreenOnForPlayback(localPlayer.isPlaying() || localPlayer.isPreparing());
         if (homeMics != null && micSession == null && !pairingStopped) startMic();
         if (waitingForSearch && pendingSearchInput == null && page.equals("search")) requestSearch("");
     }
     @Override protected void onStop() {
         activityStarted=false;
+        keepScreenOnForPlayback(false);
         cancelSidebarTab();
         cancelRecommendSwitch();
         if (pendingSearchInput != null) { uiHandler.removeCallbacks(pendingSearchInput); pendingSearchInput = null; }
