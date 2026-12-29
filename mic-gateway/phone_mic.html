@@ -771,8 +771,18 @@ prepare();
       }else offline(e.status===403?'二维码已失效，请重新扫码':e.status===409?'点歌人数已满，请稍后再试':'连接失败，请确认手机与电视在同一网络');
     }
   }
+  let nextAction=0;
   async function request(op,body){
     const data=channel;
+    if(op==='add' || op==='pin' || op==='remove' || op==='play'){
+      // Space consecutive taps without delaying audio controls or queue reads.
+      const now=performance.now();
+      const delay=Math.max(0,nextAction-now);
+      if(delay>1500)throw new Error('请稍后再试');
+      nextAction=now+delay+500;
+      if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
+      if(channel!==data || !open())throw new Error('连接已变化，请重试');
+    }
     const response=JSON.parse(await data.request(op,body));
     if(response.error)throw new Error(response.error);
     return response;
