@@ -82,13 +82,14 @@ public final class MainActivity extends Activity {
     private SongMedia playingMedia;
     private int offset = 0;
     private MicSession micSession;
-    private android.app.Dialog micDialog;
-    private TextView micEntry, micStateView, micHost, micAction;
-    private ImageView micQr;
+    private android.app.Dialog micDialog, removeMicDialog;
+    private TextView micEntry, micAction;
+    private MicPanel homeMics, expandedMics;
+    private MicRoster.Seat[] micSeats = new MicRoster.Seat[MicRoster.CAPACITY];
+    private MicRoster.Seat removingSeat;
     private String micState = "";
     private Bitmap micCode;
-    private String micAddress = "";
-    private boolean micPaired;
+    private boolean pairingStopped;
     private volatile int queryGeneration = 0;
     /** 媒体解析/播放请求的作废计数：切歌、返回、选择另一首歌或新请求时递增，旧结果据此丢弃。 */
     private int mediaGeneration = 0;
@@ -306,6 +307,7 @@ public final class MainActivity extends Activity {
     }
     private void render(String wanted) {
         micEntry = null;
+        homeMics = null;
         root.removeAllViews(); desiredFocus = null; searchInput=null;searchResults=null;
         playerControls=null; playerTitleView=null; playerSubtitleView=null; playerStatusView=null; progressText=null; progressFill=null;
         lyricView=null; detailLyricsView=null; detailSingableView=null;
@@ -356,13 +358,24 @@ public final class MainActivity extends Activity {
     private void home(String wanted) {
         heading("今晚，想唱什么？", "选一首喜欢的歌，开始你的演唱");
         ImageView art = new ImageView(this); art.setImageResource(com.earthpanda.karaoketv.R.drawable.stage);
-        art.setScaleType(ImageView.ScaleType.CENTER_CROP); add(root, art, 310, 245, 1550, 238);
-        View tint = new View(this); tint.setBackgroundColor(0xb82a2335); add(root, tint, 310, 245, 1550, 238);
+        art.setScaleType(ImageView.ScaleType.CENTER_CROP); add(root, art, 310, 245, 626, 238);
+        View tint = new View(this); tint.setBackgroundColor(0xb82a2335); add(root, tint, 310, 245, 626, 238);
         label(root, "YOUR STAGE · TONIGHT", 16, PURPLE, false, 350, 266, 600, 32);
         label(root, "把喜欢的歌，唱出来", 36, WHITE, true, 350, 305, 800, 54);
         label(root, "搜歌曲、选歌手，和家人朋友一起唱", 20, 0xffd1c6da, false, 350, 364, 900, 35);
         button(root, "⌕  搜索歌曲", "home-search", 350, 412, 178, 52, 0xff78619a, 20, () -> navigate("search"), wanted);
-        micEntry=button(root,micLabel(),"home-mic",552,412,280,52,0xff28383f,21,this::showMic,wanted);
+        homeMics = new MicPanel(this,scale,false,()->{
+            if (micCode != null) showMic();
+            else if (!micState.startsWith("正在准备")) startMic();
+        },this::confirmRemovePhone);
+        add(root,homeMics,960,214,900,300);
+        if (activityStarted && micSession == null && !pairingStopped) startMic();
+        else updateMic();
+        if ("home-mic".equals(wanted)) desiredFocus = homeMics.qrTarget;
+        if (wanted != null && wanted.startsWith("mic-seat-")) {
+            View seat = homeMics.findViewWithTag(wanted);
+            desiredFocus = seat != null && seat.isFocusable() ? seat : homeMics.qrTarget;
+        }
         label(root, "点歌方式", 25, WHITE, true, 310, 513, 400, 42);
         String[] titles = {"⌕  拼音点歌", "♙  歌手点歌", "▦  分类点歌", "▥  歌曲榜单"};
         String[] sub = {"歌名、拼音快捷查找", "按歌手寻找歌曲", "按语种浏览歌曲", "发现大家喜欢的歌"};
@@ -583,7 +596,8 @@ public final class MainActivity extends Activity {
     }
 
     private String micLabel() {
-        return micPaired ? micState : "手机麦克风";
+        for (MicRoster.Seat seat : micSeats) if (seat != null && seat.occupied()) return micState;
+        return "手机麦克风";
     }
 
     private void showMic() {
@@ -592,72 +606,96 @@ public final class MainActivity extends Activity {
         android.app.Dialog dialog = new android.app.Dialog(this, android.R.style.Theme_Material_Dialog_NoActionBar);
         micDialog = dialog;
         FrameLayout card = new FrameLayout(this);
-        card.setBackground(shape(0xff1b222b,28));
-        box(card,Color.WHITE,18,46,46,414,414);
-        micQr = new ImageView(this);
-        micQr.setContentDescription("手机麦克风连接二维码");
-        add(card,micQr,53,53,400,400);
-        label(card,"手机麦克风",36,WHITE,true,520,57,530,64);
-        micStateView=label(card,"",24,FOCUS_ACCENT,true,520,136,540,46);
-        label(card,"连接同一局域网，最多 4 部手机同时开麦",22,WHITE,false,520,207,530,38);
-        label(card,"用浏览器扫码，轻点「开麦」并允许使用麦克风",20,MUTED,false,520,249,545,38);
-        micHost=label(card,"",19,MUTED,false,520,296,535,38);
-        TextView done=button(card,"返回唱歌","mic-back",520,370,192,64,0xff405c68,21,dialog::dismiss,null);
-        micAction=button(card,"结束连接","mic-stop",734,370,192,64,0xff313743,21,()->{
+        card.setBackground(shape(0xff1a2026,24));
+        expandedMics = new MicPanel(this,scale,true,()->{
+            if (micCode == null && !micState.startsWith("正在准备")) startMic();
+            else if (micCode != null) dialog.dismiss();
+        }, this::confirmRemovePhone);
+        add(card,expandedMics,0,0,1220,436);
+        TextView done=button(card,"返回唱歌","mic-back",775,449,195,64,0xff405c68,22,dialog::dismiss,null);
+        done.setGravity(Gravity.CENTER);
+        micAction=button(card,"结束连接","mic-stop",990,449,195,64,0xff313743,22,()->{
             if (micCode == null) startMic();
-            else { stopMic(); dialog.dismiss(); }
+            else { pairingStopped = true; stopMic(); dialog.dismiss(); }
         },null);
+        micAction.setGravity(Gravity.CENTER);
         dialog.setContentView(card);
         dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
         dialog.setOnDismissListener(ignored -> {
             micDialog=null;
-            micQr=null;
-            micHost=micStateView=micAction=null;
-            if (micCode==null) stopMic();
+            expandedMics=null;
+            micAction=null;
             scheduleControlsHide();
         });
         dialog.show();
-        dialog.getWindow().setLayout(pt(1100),pt(506));
+        dialog.getWindow().setLayout(pt(1220),pt(546));
         done.requestFocus();
         if (micSession == null) startMic(); else updateMic();
     }
 
+    private void confirmRemovePhone(MicRoster.Seat seat) {
+        if (removeMicDialog != null || micSession == null || !seat.occupied()) return;
+        MicSession session = micSession;
+        android.app.Dialog dialog = new android.app.Dialog(this, android.R.style.Theme_Material_Dialog_NoActionBar);
+        removeMicDialog = dialog;
+        removingSeat = seat;
+        FrameLayout card = new FrameLayout(this);
+        card.setBackground(shape(0xff202730,24));
+        label(card,"移除 " + seat.number + " 号麦？",32,WHITE,true,40,29,580,54);
+        label(card,seat.name,23,FOCUS_ACCENT,true,40,92,580,42).setEllipsize(android.text.TextUtils.TruncateAt.END);
+        label(card,"这部手机将停止传声，重新扫码后可再次加入。",21,MUTED,false,40,140,590,42);
+        TextView cancel=button(card,"取消","mic-cancel",40,215,280,65,0xff35414c,22,dialog::dismiss,null);
+        cancel.setGravity(Gravity.CENTER);
+        button(card,"移除","mic-remove",340,215,280,65,0xff87444a,22,()->{
+            if (session == micSession) session.removePhone(seat.client);
+            dialog.dismiss();
+        },null).setGravity(Gravity.CENTER);
+        dialog.setContentView(card);
+        dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        dialog.setOnDismissListener(ignored -> { removingSeat = null; removeMicDialog = null; });
+        dialog.show();
+        dialog.getWindow().setLayout(pt(660),pt(320));
+        cancel.requestFocus();
+    }
+
     private void startMic() {
         stopMic();
+        pairingStopped=false;
         micState="正在准备二维码…";
         updateMic();
-        micSession=new MicSession(this,(session,code,host,state,paired,mvVolume)->{
+        micSession=new MicSession(this,(session,code,state,seats,mvVolume)->{
             if (session != micSession) return;
             localPlayer.setMvVolume(mvVolume);
             micState=state;
             micCode=code;
-            micAddress=host;
-            micPaired=paired;
+            micSeats=seats;
             updateMic();
-            if (micDialog == null && !paired) toast(state);
         });
         micSession.start();
     }
 
     private void updateMic() {
+        if (removeMicDialog != null && removingSeat != null) {
+            MicRoster.Seat now = micSeats[removingSeat.number-1];
+            if (now == null || !now.occupied() || !now.client.equals(removingSeat.client)) removeMicDialog.dismiss();
+        }
+        if (homeMics != null) homeMics.bind(micCode,micState,micSeats);
         if (micEntry != null) micEntry.setText(micLabel());
-        if (micDialog == null) return;
-        micQr.setImageBitmap(micCode);
-        if (micQr.getDrawable()!=null) micQr.getDrawable().setFilterBitmap(false);
-        micStateView.setText(micState);
-        micHost.setText(micAddress);
-        micAction.setText(micCode==null?"重试":"结束连接");
-        micAction.setEnabled(!micState.startsWith("正在准备"));
+        if (expandedMics != null) {
+            expandedMics.bind(micCode,micState,micSeats);
+            micAction.setText(micCode==null?"重试":"结束连接");
+            micAction.setEnabled(!micState.startsWith("正在准备"));
+        }
     }
 
     private void stopMic() {
         if (micSession!=null) micSession.close();
         localPlayer.setMvVolume(100);
         micSession=null;
-        micPaired=false;
+        micSeats=new MicRoster.Seat[MicRoster.CAPACITY];
         micCode=null;
-        micState=micAddress="";
-        if (micEntry!=null) micEntry.setText(micLabel());
+        micState="";
+        updateMic();
     }
 
     // ---- 播放：解析媒体结果 → 交给播放器 ----
@@ -1374,6 +1412,7 @@ public final class MainActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         activityStarted=true;
+        if (homeMics != null && micSession == null && !pairingStopped) startMic();
     }
     @Override protected void onStop() {
         activityStarted=false;

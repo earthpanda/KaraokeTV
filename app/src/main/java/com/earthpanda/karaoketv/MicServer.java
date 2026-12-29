@@ -31,7 +31,6 @@ import java.util.function.Supplier;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLServerSocketFactory;
-import javax.security.auth.x500.X500Principal;
 
 import fi.iki.elonen.NanoHTTPD;
 
@@ -39,6 +38,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 /** Serves one local page and authenticated signaling. Media goes directly over WebRTC. */
 final class MicServer extends NanoHTTPD {
+    static final String REMOVED = "removed";
     interface Signaling {
         String handle(String path, String client, String address, String body) throws Exception;
     }
@@ -62,7 +62,6 @@ final class MicServer extends NanoHTTPD {
     private final String page;
     private final Signaling signaling;
     private final Supplier<MicTuning> tuning;
-    private final NanoHTTPD landing;
 
     MicServer(Context context, LinkAddress address, int port, Signaling signaling, Supplier<MicTuning> tuning) throws Exception {
         super(address.getAddress().getHostAddress(), port);
@@ -79,36 +78,17 @@ final class MicServer extends NanoHTTPD {
             while ((n = in.read(buffer)) != -1) bytes.write(buffer, 0, n);
             page = bytes.toString("UTF-8");
         }
-        makeSecure(localTls(), null);
+        makeSecure(localTls(getHostname()), null);
         setAsyncRunner(new LimitedClients());
-        // The initial LAN page has no capture or signaling endpoints. Opening the microphone
-        // switches to the secure origin only when the user taps the button.
-        landing = new NanoHTTPD(getHostname(), 0) {
-            @Override public Response serve(IHTTPSession req) {
-                try {
-                    if (req.getMethod() == Method.GET && "/".equals(req.getUri())
-                            && onLink(req.getRemoteIpAddress()) && authority().equals(req.getHeaders().get("host"))) {
-                        return html(page.replace("data-secure-port=\"\"", "data-secure-port=\"" + MicServer.this.getListeningPort() + "\""));
-                    }
-                } catch (IOException ignored) {}
-                return reply(Response.Status.NOT_FOUND,"");
-            }
-        };
-        landing.setAsyncRunner(new LimitedClients());
     }
 
     void open() throws IOException {
         start(6000, true);
-        landing.start(6000, true);
     }
 
-    @Override public void stop() {
-        landing.stop();
-        super.stop();
+    String pairingUrl() {
+        return "https://" + getHostname() + ":" + getListeningPort() + "/#" + token;
     }
-
-    String authority() { return getHostname() + ":" + landing.getListeningPort(); }
-    String pairingUrl() { return "http://" + authority() + "/#" + token; }
 
     private Response html(String content) {
         content = content.replace("data-defaults=\"\"", "data-defaults=\"" + tuning.get().encode() + "\"");
@@ -119,7 +99,7 @@ final class MicServer extends NanoHTTPD {
         return r;
     }
 
-    private static SSLServerSocketFactory localTls() throws Exception {
+    private static synchronized SSLServerSocketFactory localTls(String host) throws Exception {
         final String alias = "phone-mic-local";
         KeyStore keys = KeyStore.getInstance("AndroidKeyStore");
         keys.load(null);
@@ -129,11 +109,16 @@ final class MicServer extends NanoHTTPD {
                 KeyInfo.class).getDigests()).contains(KeyProperties.DIGEST_NONE)) {
             KeyPairGenerator generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
             generator.initialize(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
-                    .setCertificateSubject(new X500Principal("CN=Local Microphone"))
                     .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
                     .setDigests(KeyProperties.DIGEST_NONE, KeyProperties.DIGEST_SHA256)
                     .build());
             generator.generateKeyPair();
+        }
+        java.security.cert.X509Certificate current = (java.security.cert.X509Certificate) keys.getCertificate(alias);
+        if (!MicCertificate.matches(current, host)) {
+            java.security.PrivateKey key = (java.security.PrivateKey) keys.getKey(alias, null);
+            java.security.cert.X509Certificate cert = MicCertificate.issue(key, current.getPublicKey(), host);
+            keys.setKeyEntry(alias, key, null, new java.security.cert.Certificate[]{cert});
         }
         KeyManagerFactory km = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
         km.init(keys, null);
@@ -172,6 +157,7 @@ final class MicServer extends NanoHTTPD {
             byte[] bytes = new byte[length];
             new DataInputStream(req.getInputStream()).readFully(bytes);
             String result = signaling.handle(req.getUri(), client, req.getRemoteIpAddress(), new String(bytes, UTF_8));
+            if (REMOVED.equals(result)) return reply(Response.Status.FORBIDDEN, REMOVED);
             return reply(result == null ? Response.Status.CONFLICT : Response.Status.OK,
                     result == null ? "麦克风已满或连接已结束，请稍后重试" : result);
         } catch (Exception e) {

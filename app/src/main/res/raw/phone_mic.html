@@ -61,10 +61,10 @@ body[data-mode] #end{margin-top:12px;padding:12px}
 }
 </style>
 </head>
-<body data-secure-port="" data-defaults="">
+<body data-defaults="">
 <main>
 <header>唱点<span id="state" role="status">等待开麦</span></header>
-<h1>手机麦克风</h1>
+<h1 id="title">手机麦克风</h1>
 <p id="note" aria-live="polite">请先调低电视音量，再轻点开麦</p>
 <button id="mic">
 <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true">
@@ -95,8 +95,9 @@ body[data-mode] #end{margin-top:12px;padding:12px}
 <script>
 'use strict';
 const el=id=>document.getElementById(id);
-const [key,level]=location.hash.slice(1).split(':');
+const key=location.hash.slice(1);
 let session=null;
+let removed=false;
 const [voiceDefault,mvDefault,roomDefault,modeDefault]=document.body.dataset.defaults.split(':');
 let preferSing=modeDefault!=='0';
 let editedVoice=false;
@@ -242,7 +243,33 @@ function reset(note){
     if(s.joining)post(s,'leave',mixBody(s,s.edits),true).catch(()=>{});
     if(s.lock) s.lock.release().catch(()=>{});
   }
-  show('off','未连接',note,'重新开麦');
+  el('title').textContent='手机麦克风';
+  if(removed){
+    show('off','已移除','电视已移除这部手机，如需加入请重新扫码','已断开');
+    el('mic').disabled=true;
+  }else show('off','未连接',note,'重新开麦');
+}
+function pairingEnded(error){
+  if(error.message==='removed'){
+    removed=true;
+    try{history.replaceState(null,'',location.pathname);}catch(e){}
+  }
+  reset('配对已结束，请重新扫码');
+}
+async function phoneName(){
+  const ua=navigator.userAgent;
+  if(/iPhone/.test(ua))return 'iPhone';
+  if(/iPad/.test(ua))return 'iPad';
+  if(!/Android/i.test(ua))return '手机';
+  const match=ua.match(/Android [^;()]+;\s*(?:[a-z]{2}[-_][A-Z]{2};\s*)?([^;()]+?)(?:\s+Build\/|[;)])/);
+  if(match && match[1].trim().length>1)return match[1].trim();
+  try{
+    if(navigator.userAgentData && navigator.userAgentData.getHighEntropyValues){
+      const info=await navigator.userAgentData.getHighEntropyValues(['model']);
+      if(info.model && info.model.length>1)return info.model;
+    }
+  }catch(e){}
+  return 'Android 手机';
 }
 async function post(s,path,body,keepalive=false){
   const controller=new AbortController();
@@ -319,8 +346,9 @@ async function pulse(s){
   clearTimeout(s.retryPulse);
   try{
     const changes={...s.edits};
-    const [count,mv]=(await post(s,'mix',mixBody(s,changes))).split(':').map(Number);
+    const [count,mv,seat]=(await post(s,'mix',mixBody(s,changes))).split(':').map(Number);
     if(session!==s || s.peer!==pc)return;
+    if(seat>=1 && seat<=4)el('title').textContent=seat+' 号麦';
     s.missed=0;
     for(const name of Object.keys(changes)){
       if(s.edits[name]===changes[name])delete s.edits[name];
@@ -339,7 +367,7 @@ async function pulse(s){
     display(s);
   }catch(e){
     if(session!==s || s.peer!==pc)return;
-    if(e.status===403)return reset('配对已结束，请重新扫码');
+    if(e.status===403)return pairingEnded(e);
     if(e.status===409 || ++s.missed>=2)return reconnect(s);
     display(s);
     s.retryPulse=setTimeout(()=>pulse(s),600);
@@ -367,7 +395,12 @@ async function connect(s,retry){
         clearTimeout(s.timeout);
         clearTimeout(s.lost);
         s.lastPacket=performance.now();
-        if(!s.heartbeat)s.heartbeat=setInterval(()=>pulse(s),2200);
+        if(!s.heartbeat){
+          s.heartbeat=setInterval(()=>pulse(s),1500);
+          s.phoneName.then(name=>{
+            if(session===s && s.peer===pc)post(s,'identify',name).catch(()=>{});
+          });
+        }
         pulse(s);
         display(s);
         if(navigator.wakeLock && !s.lock){
@@ -390,38 +423,38 @@ async function connect(s,retry){
     if(session===s && s.peer===pc)await pc.setRemoteDescription({type:'answer',sdp:answer});
   }catch(e){
     if(session!==s || (pc && s.peer!==pc))return;
-    if(e.status===403)return reset('配对已结束，请重新扫码');
+    if(e.status===403)return pairingEnded(e);
     if(!retry && e.status===409)return reset('麦克风已满，请稍后重试');
     reconnect(s);
   }
 }
 async function start(){
-  if(!/^[A-Za-z0-9_-]{32}$/.test(key))return reset('连接信息不完整，请重新打开电视上的二维码');
-  const port=document.body.dataset.securePort;
-  if(port){
-    location.replace('https://'+location.hostname+':'+port+'/#'+key+':'+(editedVoice?el('volume').value:'auto'));
-    return;
-  }
+  if(removed)return;
+  if(!/^[A-Za-z0-9_-]{32}$/.test(key))return reset('配对信息不完整，请用系统相机重新扫码');
   if(!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.RTCPeerConnection)
-    return reset('当前浏览器无法使用麦克风，请用系统浏览器或 Chrome 打开此页');
+    return reset('当前页面无法使用麦克风，请用系统相机扫码，在系统浏览器打开');
   const s=session={id:Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join(''),
     attempt:0,edits:editedVoice?{volume:el('volume').value}:{}};
-  show('waiting','请求权限','请允许使用麦克风','等待授权');
+  show('waiting','连接中','正在检查电视上的空闲麦位','连接中');
   try{
     await post(s,'ready','');
     if(session!==s)return;
+    show('waiting','请求权限','请允许使用麦克风','等待授权');
     const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:false,autoGainControl:false},video:false});
     if(session!==s){stream.getTracks().forEach(t=>t.stop());return;}
     s.stream=stream;
     s.track=stream.getAudioTracks()[0];
+    s.phoneName=phoneName().catch(()=>'手机');
     editedVoice=false;
     s.track.onended=()=>{if(session===s)reset('麦克风已停止，请重新开麦');};
     show('waiting','连接中','正在连接电视','连接中');
     await connect(s,false);
   }catch(e){
     if(session!==s)return;
+    if(e.status===409)return reset('4 个麦位都已占用，请等有人退出后再开麦');
+    if(e.status===403)return pairingEnded(e);
     const messages={NotAllowedError:'请在浏览器的网站设置中允许使用麦克风，再重试',NotFoundError:'未找到麦克风',NotReadableError:'麦克风可能被其他应用占用'};
-    reset(messages[e.name] || (/^[\u4e00-\u9fff]/.test(e.message)?e.message:'无法连接电视，请检查 Wi-Fi 或重新打开连接页面'));
+    reset(messages[e.name] || '无法连接电视，请确认连接同一 Wi-Fi，并用系统相机重新扫码');
   }
 }
 el('mic').onclick=()=>{
@@ -469,12 +502,6 @@ document.addEventListener('visibilitychange',()=>{
   if(document.hidden && session && session.stream)reset('切到后台已停止传声，轻点可再次连接');
 });
 window.addEventListener('hashchange',()=>location.reload());
-if(location.protocol==='https:' && (level==='auto' || /^\d{1,3}$/.test(level))){
-  history.replaceState(null,'','/#'+key);
-  editedVoice=level!=='auto';
-  if(editedVoice)setLevel('volume','amount',level);
-  start();
-}
 </script>
 </body>
 </html>

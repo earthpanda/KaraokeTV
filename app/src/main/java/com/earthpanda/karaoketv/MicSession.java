@@ -17,6 +17,7 @@ import com.google.zxing.qrcode.QRCodeWriter;
 import java.io.IOException;
 import java.net.BindException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -41,7 +42,7 @@ import livekit.org.webrtc.audio.JavaAudioDeviceModule;
 /** One foreground session. Native peer calls and teardown are serialized off the UI thread. */
 final class MicSession {
     interface Listener {
-        void changed(MicSession source, Bitmap code, String host, String state, boolean paired, int mvVolume);
+        void changed(MicSession source, Bitmap code, String state, MicRoster.Seat[] seats, int mvVolume);
     }
 
     private final Context context;
@@ -53,7 +54,8 @@ final class MicSession {
     private PeerConnectionFactory factory;
     private LinkAddress address;
     private Bitmap qr;
-    private static final int MAX_PHONES = 4;
+    private final MicRoster roster = new MicRoster();
+    private MicRoster.Seat[] lastSeats;
     private final Map<String, Call> calls = new LinkedHashMap<>();
     private String lastState;
     private SharedPreferences preferences;
@@ -110,14 +112,14 @@ final class MicSession {
                 break;
             }
         }
-        if (state.equals(lastState) && level == lastMvVolume) return;
+        MicRoster.Seat[] seats = qr == null ? new MicRoster.Seat[MicRoster.CAPACITY] : roster.snapshot();
+        if (state.equals(lastState) && level == lastMvVolume && Arrays.equals(lastSeats, seats)) return;
+        lastSeats = seats;
         lastState = state;
         lastMvVolume = level;
         final int gain = level;
         Bitmap image = qr;
-        String host = image == null ? "" : server.authority();
-        boolean paired = !calls.isEmpty();
-        ui.post(() -> { if (!closed) listener.changed(this, image, host, state, paired, gain); });
+        ui.post(() -> { if (!closed) listener.changed(this, image, state, seats, gain); });
     }
 
     private void check() {
@@ -140,6 +142,7 @@ final class MicSession {
             if (SystemClock.elapsedRealtime() - call.lastSeen > 9000) drop(call,"手机已断开，可重新连接");
             else if (call.connected) call.stats();
         }
+        if (!calls.isEmpty()) status();
     }
 
     private void fail(String message) {
@@ -171,13 +174,16 @@ final class MicSession {
     private String request(String path, String client, String ip, String body) throws Exception {
         return worker.submit(() -> {
             if (closed || server == null) return null;
-            if ("/ready".equals(path)) return calls.size() < MAX_PHONES ? "ok" : null;
+            if (roster.blocked(client)) return MicServer.REMOVED;
+            if ("/ready".equals(path)) return calls.size() < MicRoster.CAPACITY ? "ok" : null;
             if ("/join".equals(path) || "/rejoin".equals(path)) {
                 Call prior = calls.get(client);
                 if (prior != null && (!"/rejoin".equals(path) || !ip.equals(prior.ip))) return null;
-                if (prior == null && calls.size() >= MAX_PHONES) return null;
+                if (prior == null && calls.size() >= MicRoster.CAPACITY) return null;
                 String offer = MicSdp.filter(body, ip, true);
+                if (roster.join(client, "/rejoin".equals(path)) == null) return null;
                 Call call = new Call(client, ip);
+                call.reconnecting = "/rejoin".equals(path);
                 calls.put(client,call);
                 if (prior != null) {
                     // Carry the current mix through renegotiation without briefly raising the MV.
@@ -198,7 +204,11 @@ final class MicSession {
             }
             Call call = calls.get(client);
             if (call == null || !ip.equals(call.ip)) return null;
-            if ("/leave".equals(path)) {
+            if ("/identify".equals(path)) {
+                roster.identify(client, body);
+                status();
+                return Integer.toString(roster.find(client).number);
+            } else if ("/leave".equals(path)) {
                 if (!body.isEmpty()) saveEdits(body.split(":", -1));
                 drop(call,"手机已断开，可重新连接");
             } else if ("/pulse".equals(path) || "/mix".equals(path)) {
@@ -208,11 +218,12 @@ final class MicSession {
                 int voice = muted ? 0 : percent(levels[0]);
                 if (mix) saveEdits(levels);
                 call.lastSeen = SystemClock.elapsedRealtime();
+                call.hasLevel = true;
                 call.muted = muted;
                 call.volume = voice;
                 call.applyVolume();
                 status();
-                return mix ? call.received + ":" + tuning.mv : Long.toString(call.received);
+                return mix ? call.received + ":" + tuning.mv + ":" + roster.find(client).number : Long.toString(call.received);
             } else return null;
             return "ok";
         }).get(10, TimeUnit.SECONDS);
@@ -256,25 +267,39 @@ final class MicSession {
     private void status() {
         int active = 0, connected = 0;
         for (Call call : calls.values()) {
-            if (call.connected) {
-                connected++;
-                if (!call.muted && call.volume > 0 && call.receiving()) active++;
-            }
+            MicRoster.State state = call.state();
+            roster.update(call.id, state);
+            if (roster.find(call.id).connected()) connected++;
+            if (state == MicRoster.State.LIVE) active++;
         }
-        if (connected == 0) publish("手机连接中");
-        else if (calls.size() > 1) publish(connected + " 部连接 · " + active + " 部开麦");
-        else {
-            Call current = calls.values().iterator().next();
-            if (current.muted || current.volume == 0) publish("手机已静音");
-            else publish(current.receiving() ? "手机已开麦 · " + current.volume + "%" : "等待手机传声");
-        }
+        if (calls.isEmpty()) publish("等待手机扫码");
+        else if (connected == 0) publish("手机连接中");
+        else publish(connected + " 部连接 · " + active + " 部开麦");
+    }
+
+    void removePhone(String client) {
+        execute(() -> {
+            Call call = calls.get(client);
+            if (!closed && call != null) drop(call, "已移除手机", true);
+        });
     }
 
     private void drop(Call call, String message) {
+        drop(call, message, false);
+    }
+
+    private void drop(Call call, String message, boolean kick) {
+        if (calls.get(call.id) != call) return;
         calls.remove(call.id);
+        MicRoster.Seat notice = roster.leave(call.id, kick);
         call.dispose();
         if (calls.isEmpty()) publish(message);
         else status();
+        if (notice != null) worker.schedule(() -> {
+            if (closed || qr == null) return;
+            roster.clearNotice(notice);
+            status();
+        }, 5, TimeUnit.SECONDS);
     }
 
     private final class Call implements PeerConnection.Observer {
@@ -285,7 +310,7 @@ final class MicSession {
         long received, lastAudio, connectedAt;
         PeerConnection peer;
         AudioTrack track;
-        boolean connected, muted;
+        boolean connected, muted, hasLevel, reconnecting;
         int volume;
 
         Call(String id, String ip) { this.id = id; this.ip = ip; }
@@ -320,6 +345,14 @@ final class MicSession {
         }
 
         void applyVolume() { if (track != null) track.setVolume(muted ? 0 : volume / 100.0); }
+        MicRoster.State state() {
+            if (!connected) return reconnecting || connectedAt != 0 ? MicRoster.State.RECONNECTING : MicRoster.State.JOINING;
+            if (SystemClock.elapsedRealtime() - lastSeen > 5500) return MicRoster.State.RECONNECTING;
+            if (!hasLevel) return MicRoster.State.READY;
+            if (muted || volume == 0) return MicRoster.State.MUTED;
+            if (receiving()) return MicRoster.State.LIVE;
+            return hasAudioOrStarting() ? MicRoster.State.READY : MicRoster.State.RECONNECTING;
+        }
         boolean receiving() { return received > 0 && SystemClock.elapsedRealtime() - lastAudio < 6500; }
         boolean hasAudioOrStarting() {
             long now = SystemClock.elapsedRealtime();
