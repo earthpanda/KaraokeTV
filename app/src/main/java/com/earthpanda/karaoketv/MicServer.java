@@ -26,6 +26,7 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
@@ -60,12 +61,14 @@ final class MicServer extends NanoHTTPD {
     private final String token;
     private final String page;
     private final Signaling signaling;
+    private final Supplier<MicTuning> tuning;
     private final NanoHTTPD landing;
 
-    MicServer(Context context, LinkAddress address, int port, Signaling signaling) throws Exception {
+    MicServer(Context context, LinkAddress address, int port, Signaling signaling, Supplier<MicTuning> tuning) throws Exception {
         super(address.getAddress().getHostAddress(), port);
         this.link = address;
         this.signaling = signaling;
+        this.tuning = tuning;
         byte[] key = new byte[24];
         new SecureRandom().nextBytes(key);
         token = Base64.getUrlEncoder().withoutPadding().encodeToString(key);
@@ -108,6 +111,7 @@ final class MicServer extends NanoHTTPD {
     String pairingUrl() { return "http://" + authority() + "/#" + token; }
 
     private Response html(String content) {
+        content = content.replace("data-defaults=\"\"", "data-defaults=\"" + tuning.get().encode() + "\"");
         Response r = newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", content);
         r.addHeader("Cache-Control", "no-store");
         r.addHeader("Referrer-Policy", "no-referrer");

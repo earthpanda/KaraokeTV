@@ -1,6 +1,7 @@
 package com.earthpanda.karaoketv;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.media.AudioAttributes;
 import android.net.LinkAddress;
@@ -55,7 +56,9 @@ final class MicSession {
     private static final int MAX_PHONES = 4;
     private final Map<String, Call> calls = new LinkedHashMap<>();
     private String lastState;
-    private int mvVolume = 35;
+    private SharedPreferences preferences;
+    private volatile MicTuning tuning = MicTuning.DEFAULT;
+    private long networkLostAt;
     private int lastMvVolume = -1;
 
     MicSession(Context context, Listener listener) {
@@ -66,14 +69,16 @@ final class MicSession {
     void start() {
         worker.execute(() -> {
             try {
+                preferences = context.getSharedPreferences("mic_tuning", Context.MODE_PRIVATE);
+                tuning = MicTuning.restore(preferences.getString("defaults", null));
                 address = MicServer.localAddress(context);
                 // Keep the browser origin stable so it can reuse an existing site permission.
-                server = new MicServer(context, address, 42443, this::request);
+                server = new MicServer(context, address, 42443, this::request, () -> tuning);
                 try {
                     server.open();
                 } catch (BindException busy) {
                     server.stop();
-                    server = new MicServer(context, address, 0, this::request);
+                    server = new MicServer(context, address, 0, this::request, () -> tuning);
                     server.open();
                 }
                 if (closed) return;
@@ -100,8 +105,8 @@ final class MicSession {
         // never on the number of phones or which one last sent a heartbeat.
         int level = 100;
         for (Call call : calls.values()) {
-            if (call.connected && !call.muted && call.volume > 0 && call.hasAudioOrStarting()) {
-                level = mvVolume;
+            if (!call.muted && call.volume > 0 && call.hasAudioOrStarting()) {
+                level = tuning.mv;
                 break;
             }
         }
@@ -116,11 +121,20 @@ final class MicSession {
     }
 
     private void check() {
+        long now = SystemClock.elapsedRealtime();
         try {
-            if (!address.equals(MicServer.localAddress(context))) throw new IOException();
+            if (!address.equals(MicServer.localAddress(context))) {
+                fail("网络地址已变化，请重新配对");
+                return;
+            }
+            networkLostAt = 0;
         } catch (Exception e) {
-            fail("网络已变化，请重新连接");
-            return;
+            // Brief Wi-Fi roaming can temporarily clear the active network.
+            if (networkLostAt == 0) networkLostAt = now;
+            if (now - networkLostAt >= 10000) {
+                fail("网络已断开，请恢复后重新配对");
+                return;
+            }
         }
         for (Call call : new ArrayList<>(calls.values())) {
             if (SystemClock.elapsedRealtime() - call.lastSeen > 9000) drop(call,"手机已断开，可重新连接");
@@ -158,11 +172,20 @@ final class MicSession {
         return worker.submit(() -> {
             if (closed || server == null) return null;
             if ("/ready".equals(path)) return calls.size() < MAX_PHONES ? "ok" : null;
-            if ("/join".equals(path)) {
-                if (calls.containsKey(client) || calls.size() >= MAX_PHONES) return null;
+            if ("/join".equals(path) || "/rejoin".equals(path)) {
+                Call prior = calls.get(client);
+                if (prior != null && (!"/rejoin".equals(path) || !ip.equals(prior.ip))) return null;
+                if (prior == null && calls.size() >= MAX_PHONES) return null;
                 String offer = MicSdp.filter(body, ip, true);
                 Call call = new Call(client, ip);
                 calls.put(client,call);
+                if (prior != null) {
+                    // Carry the current mix through renegotiation without briefly raising the MV.
+                    call.lastAudio = prior.lastAudio;
+                    call.volume = prior.volume;
+                    call.muted = prior.muted;
+                    prior.dispose();
+                }
                 try {
                     if (factory == null) createFactory();
                     status();
@@ -176,22 +199,30 @@ final class MicSession {
             Call call = calls.get(client);
             if (call == null || !ip.equals(call.ip)) return null;
             if ("/leave".equals(path)) {
+                if (!body.isEmpty()) saveEdits(body.split(":", -1));
                 drop(call,"手机已断开，可重新连接");
             } else if ("/pulse".equals(path) || "/mix".equals(path)) {
                 boolean mix = "/mix".equals(path);
                 String[] levels = body.split(":", -1);
                 boolean muted = "muted".equals(levels[0]);
                 int voice = muted ? 0 : percent(levels[0]);
-                if (mix && levels.length == 2) mvVolume = percent(levels[1]);
+                if (mix) saveEdits(levels);
                 call.lastSeen = SystemClock.elapsedRealtime();
                 call.muted = muted;
                 call.volume = voice;
                 call.applyVolume();
                 status();
-                return mix ? call.received + ":" + mvVolume : Long.toString(call.received);
+                return mix ? call.received + ":" + tuning.mv : Long.toString(call.received);
             } else return null;
             return "ok";
         }).get(10, TimeUnit.SECONDS);
+    }
+
+    private void saveEdits(String[] levels) {
+        MicTuning next = tuning.update(levels);
+        if (next == tuning) return;
+        tuning = next;
+        preferences.edit().putString("defaults", next.encode()).apply();
     }
 
     private static int percent(String value) {
@@ -291,7 +322,8 @@ final class MicSession {
         void applyVolume() { if (track != null) track.setVolume(muted ? 0 : volume / 100.0); }
         boolean receiving() { return received > 0 && SystemClock.elapsedRealtime() - lastAudio < 6500; }
         boolean hasAudioOrStarting() {
-            return receiving() || SystemClock.elapsedRealtime() - connectedAt < 6500;
+            long now = SystemClock.elapsedRealtime();
+            return (lastAudio > 0 && now - lastAudio < 6500) || (connected && now - connectedAt < 6500);
         }
         void dispose() {
             if (peer != null) peer.dispose();
