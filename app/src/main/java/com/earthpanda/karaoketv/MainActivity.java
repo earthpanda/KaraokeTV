@@ -418,6 +418,18 @@ public final class MainActivity extends Activity {
         refreshSongStates();
         toast("已加入已点");
     }
+    private boolean removeWaitingRow(VerticalGridView grid,CatalogStore.Song song,boolean home) {
+        if (grid==null || !(grid.getAdapter() instanceof SongAdapter)) return false;
+        SongAdapter adapter=(SongAdapter)grid.getAdapter();
+        int position=songIndex(adapter.songs,song);
+        if (position<0 || adapter.songs.size()==1) return false;
+        adapter.songs.remove(position);
+        adapter.notifyItemRemoved(position);
+        if (position==0) adapter.notifyItemChanged(0,"queue-order");
+        TextView count=home ? homeQueue.findViewWithTag("home-count") : queuePanel.findViewWithTag("drawer-count");
+        if (count!=null) count.setText(home ? adapter.songs.size()+" 首待唱" : "待唱  "+adapter.songs.size());
+        return true;
+    }
     private void refreshQueueActions(SongAdapter adapter, CatalogStore.Song song, CatalogStore.Song displaced) {
         if (adapter == null) return;
         int pinned = songIndex(adapter.songs, song);
@@ -2160,9 +2172,38 @@ public final class MainActivity extends Activity {
                 addToQueue(song,true);
                 return "已点";
             }
+            @Override public String queueAction(CatalogStore.Song song,String action,int generation) {
+                if (!activityStarted || !queueReady) return "电视暂未就绪";
+                int position=queue.indexOf(song);
+                if (position<0 || isCurrent(song)) return "列表已更新，请重试";
+                if ("remove".equals(action)) {
+                    boolean first=position==firstWaitingIndex();
+                    queue.remove(position);
+                    failedQueueKeys.remove(song.key());
+                    persistQueue();
+                    localVideos.refresh();
+                    int next=firstWaitingIndex();
+                    CatalogStore.Song promoted=first && next>=0 ? queue.get(next) : song;
+                    if (browseAdapter!=null) refreshQueueActions(browseAdapter,song,promoted);
+                    if (favoriteAdapter!=null) refreshQueueActions(favoriteAdapter,song,promoted);
+                    if (page.equals("home") && homeQueue!=null && !removeWaitingRow(homeQueueGrid,song,true))
+                        drawHomeQueue();
+                    if (drawer && !removeWaitingRow(drawerGrid,song,false)) redrawQueue("q-close");
+                    return "已从待唱列表移除";
+                }
+                if ("play".equals(action)) {
+                    if (mediaGeneration!=generation) return "当前歌曲已切换，请重新确认";
+                    playSong(song);
+                    return "已请求播放";
+                }
+                if (position==firstWaitingIndex()) return "已是下一首";
+                pinSong(song);
+                return "已排为下一首";
+            }
             @Override public PhoneSongs.Snapshot read(int offset) {
                 PhoneSongs.Snapshot result=new PhoneSongs.Snapshot();
                 result.current=playingSong;
+                result.generation=mediaGeneration;
                 result.state=currentSongState();
                 for(CatalogStore.Song song:queue) {
                     if(isCurrent(song)) continue;

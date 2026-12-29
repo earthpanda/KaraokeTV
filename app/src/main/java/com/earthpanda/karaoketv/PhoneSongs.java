@@ -21,13 +21,14 @@ import com.earthpanda.karaoketv.CatalogStore.Song;
 final class PhoneSongs {
     interface Host {
         String add(Song song);
+        String queueAction(Song song,String action,int generation);
         Snapshot read(int offset);
     }
     static final int SIZE = 20;
     static final class Snapshot {
         Song current;
         String state;
-        int count;
+        int count, generation;
         final List<Song> waiting = new ArrayList<>();
     }
     private final Host host;
@@ -89,6 +90,8 @@ final class PhoneSongs {
 
     final class Guest {
         private final LinkedHashMap<String,Song> choices=new LinkedHashMap<>();
+        // Tokens are stable while the same song remains visible. A stale tap never targets a row number.
+        private final LinkedHashMap<String,Song> waiting=new LinkedHashMap<>();
         private long lastAdd,lastRead,lastList;
         private volatile boolean gone;
         private volatile int latest;
@@ -112,6 +115,19 @@ final class PhoneSongs {
                     ui.post(()->{
                         if (!gone && !stopped) reply.accept("{\"result\":"+JSONObject.quote(host.add(song))+"}");
                     });
+                } else if ("pin".equals(op) || "play".equals(op) || "remove".equals(op)) {
+                    if(now-lastAdd<400) throw new IllegalArgumentException();
+                    lastAdd=now;
+                    String[] args=body.split(":",2);
+                    int generation=Integer.parseInt(args[1]);
+                    Song song;
+                    synchronized(waiting) { song=waiting.get(args[0]); }
+                    if(song==null) { reply.accept("{\"error\":\"列表已更新，请重试\"}"); return; }
+                    ui.post(()->{
+                        if(gone || stopped) return;
+                        String result=host.queueAction(song,op,generation);
+                        reply.accept("{\"result\":"+JSONObject.quote(result)+"}");
+                    });
                 } else if ("queue".equals(op)) {
                     if(now-lastRead<250) throw new IllegalArgumentException();
                     lastRead=now;
@@ -124,10 +140,23 @@ final class PhoneSongs {
                             snapshots.execute(()->{
                                 try {
                                     JSONArray rows=new JSONArray();
-                                    for (Song s:snapshot.waiting) rows.put(describe(s));
+                                    synchronized(waiting) {
+                                        LinkedHashMap<String,Song> visible=new LinkedHashMap<>();
+                                        for (Song s:snapshot.waiting) {
+                                            String token=null;
+                                            for (String key:waiting.keySet()) {
+                                                if (waiting.get(key)==s) { token=key; break; }
+                                            }
+                                            if (token==null) token=UUID.randomUUID().toString();
+                                            visible.put(token,s);
+                                            rows.put(describe(s).put("token",token));
+                                        }
+                                        waiting.clear();
+                                        waiting.putAll(visible);
+                                    }
                                     reply.accept(new JSONObject().put("rows",rows).put("total",snapshot.count)
                                             .put("current",snapshot.current==null?null:describe(snapshot.current))
-                                            .put("state",snapshot.state).toString());
+                                            .put("generation",snapshot.generation).put("state",snapshot.state).toString());
                                 } catch(Exception error) { reply.accept("{\"error\":\"已点列表读取失败\"}"); }
                             });
                         } catch(RejectedExecutionException e) { reply.accept("{\"error\":\"请稍后重试\"}"); }

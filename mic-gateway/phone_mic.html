@@ -112,6 +112,21 @@ nav [aria-pressed=true]{color:#9ce1ff;font-weight:650}
 #tip{position:fixed;bottom:calc(90px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);background:#d9efff;color:#122235;padding:10px 18px;border-radius:24px;font-size:14px;white-space:nowrap;z-index:6}
 #tip:empty{display:none}
 @media(max-width:370px){.record{right:-47px}#desk{padding-inline:15px}#now b{font-size:18px}}
+header .expand,#desk header .expand{background:none;color:#bad3e5;width:42px;height:42px;display:grid;place-items:center;padding:0;margin:-5px -9px -5px 4px}
+.expand svg{width:21px;height:21px}
+#state,#link{margin-left:auto}
+.row .queueAction{flex:none;margin-left:-10px}
+.row .queueAction svg{padding:6px}
+.row .queueAction.pin svg,.row .queueAction.remove svg{background:none;color:#a6bed0}
+.row .queueAction.remove svg{color:#b5a6b0}
+.row .queueAction.play{margin-left:-4px}
+.row .queueAction.play.noPin{margin-right:48px}
+#confirmPlay{position:fixed;inset:0;z-index:10;display:grid;place-items:center;padding:22px;background:#050b13ad}
+#confirmPlay>div{width:min(100%,350px);background:#1a2a39;border-radius:22px;padding:24px}
+#confirmPlay strong{font-size:19px}
+#confirmPlay p{color:#bed0df;margin:10px 0 22px;overflow-wrap:anywhere}
+#confirmPlay button{background:#293e51;border-radius:14px;padding:12px 0;width:48%}
+#confirmPlay #acceptPlay{background:#9edaff;color:#122635;float:right;font-weight:650}
 </style>
 </head>
 <body>
@@ -132,6 +147,10 @@ nav [aria-pressed=true]{color:#9ce1ff;font-weight:650}
 <button id="queueTab" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h17M3 11h8M3 17h6M15 11l7 5-7 5z"/></svg><span id="count">已点</span></button>
 <button id="micTab" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg><span id="voice">麦克风</span></button>
 </nav>
+<div id="confirmPlay" role="dialog" aria-modal="true" aria-labelledby="playHeading" hidden>
+<div><strong id="playHeading">切换当前歌曲？</strong><p id="playMessage"></p>
+<button id="cancelPlay">取消</button><button id="acceptPlay">立即播放</button></div>
+</div>
 <div id="tip" role="status"></div>
 <main hidden>
 <header>唱点<span id="state" role="status">等待开麦</span></header>
@@ -650,6 +669,42 @@ prepare();
     clearTimeout(toast);
     toast=setTimeout(()=>el('tip').textContent='',2000);
   }
+  const root=document.documentElement;
+  const enter=root.requestFullscreen || root.webkitRequestFullscreen;
+  const leave=document.exitFullscreen || document.webkitExitFullscreen;
+  const expanded=()=>!!(document.fullscreenElement || document.webkitFullscreenElement);
+  let tried=false;
+  function displayMode(){
+    const full=expanded();
+    for(const b of document.querySelectorAll('.expand')){
+      b.setAttribute('aria-label',full?'退出全屏':'全屏');
+      b.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="'+
+        (full?'M3 9h6V3m6 0v6h6M3 15h6v6m6 0v-6h6':'M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6')+'"/></svg>';
+    }
+  }
+  async function fullscreen(manual){
+    tried=true;
+    try{
+      if(expanded()){if(manual)await leave.call(document);}
+      else if(enter===root.requestFullscreen)await enter.call(root,{navigationUI:'hide'});
+      else await enter.call(root);
+    }catch(e){if(manual)tip('当前浏览器不支持切换全屏');}
+  }
+  if(enter && leave){
+    for(const header of document.querySelectorAll('header')){
+      const b=document.createElement('button');
+      b.className='expand';
+      b.onclick=()=>fullscreen(true);
+      header.append(b);
+    }
+    displayMode();
+    document.addEventListener('fullscreenchange',displayMode);
+    document.addEventListener('webkitfullscreenchange',displayMode);
+    document.addEventListener('click',e=>{
+      if(!tried && e.isTrusted && e.target.closest('nav button,#tabs button,.row button,#paging button'))
+        fullscreen(false);
+    },true);
+  }
   function status(text,loading=false,retry=''){
     el('info').textContent=text;
     el('info').classList.toggle('busy',loading);
@@ -658,6 +713,7 @@ prepare();
     el('retry').textContent=retry;
   }
   function stop(){
+    dismissPlay();
     clearTimeout(opening);
     clearInterval(timer);
     clearTimeout(refreshTimer);
@@ -721,7 +777,47 @@ prepare();
     if(response.error)throw new Error(response.error);
     return response;
   }
-  function draw(rows,waiting,p,more){
+  let pendingPlay=null,acting=false;
+  function dismissPlay(){
+    pendingPlay=null;
+    el('confirmPlay').hidden=true;
+  }
+  el('cancelPlay').onclick=dismissPlay;
+  el('confirmPlay').onclick=e=>{if(e.target===el('confirmPlay'))dismissPlay();};
+  document.addEventListener('keydown',e=>{if(e.key==='Escape')dismissPlay();});
+  el('acceptPlay').onclick=()=>{
+    const action=pendingPlay;
+    dismissPlay();
+    if(action)action();
+  };
+  function queueButton(row,item,op,generation,current){
+    const play=op==='play',remove=op==='remove',b=document.createElement('button');
+    b.className='queueAction '+op;
+    b.setAttribute('aria-label',(play?'播放 ':remove?'删除 ':'置顶 ')+item.title);
+    b.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="'+
+      (play?'M7 4v16l13-8Z':remove?'M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7':'M5 4h14M12 21V9m-6 6 6-6 6 6')+'"/></svg>';
+    const source=channel;
+    async function send(){
+      if(acting || !open() || source!==channel)return;
+      acting=true;
+      try{
+        const response=await request(op,item.token+':'+generation);
+        tip(response.result);
+      }catch(e){tip('请刷新已点列表后重试');}
+      finally{acting=false;sync();}
+    }
+    b.onclick=()=>{
+      if(!remove && (!play || !current))return send();
+      pendingPlay=send;
+      el('playHeading').textContent=remove?'从待唱列表删除？':'切换当前歌曲？';
+      el('acceptPlay').textContent=remove?'确认删除':'立即播放';
+      el('playMessage').textContent=remove?'将移除《'+item.title+'》，不影响当前演唱。':'将中断《'+current.title+'》，立即播放《'+item.title+'》。';
+      el('confirmPlay').hidden=false;
+      el('cancelPlay').focus({preventScroll:true});
+    };
+    row.append(b);
+  }
+  function draw(rows,waiting,p,more,generation,current){
     const fragment=document.createDocumentFragment();
     rows.forEach((item,i)=>{
       const row=document.createElement('div');
@@ -750,6 +846,12 @@ prepare();
           }
         };
         row.append(button);
+      }
+      if(waiting && item.token){
+        queueButton(row,item,'play',generation,current);
+        if(p!==1 || i!==0)queueButton(row,item,'pin',generation,current);
+        else row.lastChild.classList.add('noPin');
+        queueButton(row,item,'remove',generation,current);
       }
       fragment.append(row);
     });
@@ -798,8 +900,8 @@ prepare();
       el('queued').textContent='待唱歌曲 · '+total;
       if(view==='queue'){
         if(!rows.length && p>1){queuePage=1;lastQueue='';return;}
-        const key=JSON.stringify([p,rows,total]);
-        if(key!==lastQueue)draw(rows,true,p,p*20<total);
+        const key=JSON.stringify([p,rows,total,result.generation,current]);
+        if(key!==lastQueue)draw(rows,true,p,p*20<total,result.generation,current);
         lastQueue=key;
       }
     }catch(e){
