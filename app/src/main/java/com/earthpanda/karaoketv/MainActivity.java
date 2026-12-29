@@ -14,7 +14,6 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.Drawable;
-import android.graphics.drawable.StateListDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -31,7 +30,6 @@ import android.view.View;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.FrameLayout;
-import android.widget.LinearLayout;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.ScrollView;
@@ -118,11 +116,20 @@ public final class MainActivity extends Activity {
     private String browseMessage = "";
     private String browseQuery = "";
     private TextView browseStatusView, browseRetry;
+    private LoadingView resultsLoading, playbackLoading;
+    private boolean waitingForSearch, loadingArtists, queueFailed, favoritesFailed;
+
+    private LoadingView loadingCard(FrameLayout parent, int centerX, int centerY, boolean visible) {
+        LoadingView card = new LoadingView(this, scale);
+        int size = LoadingView.SIZE;
+        add(parent, card, centerX - size / 2, centerY - size / 2, size, size);
+        card.setLoading(visible);
+        return card;
+    }
     private int browsePanelHeight;
     private VerticalGridView browseGrid;
     private VerticalGridView artistGrid;
     private int artistPreferredColumn = -1;
-    private int artistFocusSequence = 0;
     private SongAdapter browseAdapter;
     private FrameLayout homeQueue;
     private VerticalGridView homeQueueGrid;
@@ -148,8 +155,12 @@ public final class MainActivity extends Activity {
     /** 正在后台查询在线 MV 的歌曲 key（用于详情页显示“正在查询”）。 */
     private String resolvingSongKey = null;
     /** 播放页状态行文案（来自解析结果、SDK 阶段回调和失败信息）。 */
+    // A pending source or buffer has no status label until playback resumes or fails.
     private String playbackStatus = "";
     private boolean drawer = false;
+    private View beforeQueue;
+    private VerticalGridView drawerGrid;
+    private long sidebarRightDownTime = -1L;
     private boolean activityStarted = false;
     private View desiredFocus;
     private EditText searchInput;
@@ -200,6 +211,10 @@ public final class MainActivity extends Activity {
         root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         root.setFocusableInTouchMode(true);
+        root.getViewTreeObserver().addOnGlobalFocusChangeListener((oldFocus, newFocus) -> {
+            if (pendingCursor != null && !pendingCursor.grid.hasFocus()) pendingCursor.cancel();
+            if (newFocus == root || newFocus == null) scheduleFocusRecovery();
+        });
         catalog = new CatalogStore(this);
         queueStore = new QueueStore(this);
         favoritesStore = new QueueStore(this, "favorite_songs");
@@ -255,15 +270,21 @@ public final class MainActivity extends Activity {
                     queue.clear(); queue.addAll(restored); queueReady = true;
                     if (browseAdapter != null) browseAdapter.notifyDataSetChanged();
                     if (favoriteAdapter != null) favoriteAdapter.notifyDataSetChanged();
+                    if (page.equals("home") && homeQueue != null) drawHomeQueue();
                     if (drawer) redrawQueue("q-first");
-                    else if (page.equals("home") && homeQueue != null) drawHomeQueue();
                     else {
                         View button = root.findViewWithTag("queue");
                         if (button instanceof TextView) ((TextView) button).setText("☷  已点  " + queue.size());
                     }
                 });
             } catch (Exception error) {
-                runOnUiThread(() -> { if (!isFinishing()) toast("已点列表读取失败，请重新打开应用"); });
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    queueFailed = true;
+                    if (homeQueue != null) drawHomeQueue();
+                    if (drawer) redrawQueue("q-close");
+                    toast("已点列表读取失败，请重新打开应用");
+                });
             }
         });
     }
@@ -287,7 +308,12 @@ public final class MainActivity extends Activity {
                     if (page.equals("my")) render("nav-my");
                 });
             } catch (Exception error) {
-                runOnUiThread(() -> { if (!isFinishing()) toast("收藏读取失败，请重新打开应用"); });
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    favoritesFailed = true;
+                    if (page.equals("my")) render("nav-my");
+                    toast("收藏读取失败，请重新打开应用");
+                });
             }
         });
     }
@@ -313,11 +339,13 @@ public final class MainActivity extends Activity {
     }
     private void refreshSongStates() {
         if (browseAdapter != null) browseAdapter.notifyDataSetChanged();
-        if (drawer) redrawQueue("q-first");
-        else if (page.equals("home") && homeQueue != null) drawHomeQueue();
+        if (drawer) {
+            if (page.equals("home") && homeQueue != null) drawHomeQueue();
+            redrawQueue("q-first");
+        } else if (page.equals("home") && homeQueue != null) drawHomeQueue();
     }
     private void addToQueue(CatalogStore.Song song, boolean first) {
-        if (!queueReady) { toast("已点列表正在恢复，请稍后再试"); return; }
+        if (!queueReady) { if (queueFailed) toast("已点列表读取失败"); return; }
         if (isCurrent(song)) { toast("这首歌正在播放"); return; }
         int existing = songIndex(queue, song);
         if (!first && existing >= 0) { toast("已在已点列表中"); return; }
@@ -338,7 +366,7 @@ public final class MainActivity extends Activity {
         persistQueue(); refreshSongStates(); toast("已从已点移除");
     }
     private void toggleFavorite(CatalogStore.Song song) {
-        if (!favoritesReady) { toast("收藏正在恢复，请稍后再试"); return; }
+        if (!favoritesReady) { if (favoritesFailed) toast("收藏读取失败"); return; }
         int index = songIndex(favorites, song);
         if (index >= 0) favorites.remove(index); else favorites.add(song);
         persistFavorites();
@@ -358,6 +386,7 @@ public final class MainActivity extends Activity {
         private boolean current, playing;
         PlayingIndicator() { super(MainActivity.this); setFocusable(false); }
         void update(boolean isCurrent, boolean isPlaying) {
+            if (current == isCurrent && playing == isPlaying) return;
             current = isCurrent; playing = isPlaying;
             setContentDescription(current ? (playing ? "正在播放" : "当前歌曲，已暂停") : "");
             invalidate();
@@ -371,120 +400,190 @@ public final class MainActivity extends Activity {
             long tick = android.os.SystemClock.uptimeMillis() / 240;
             for (int i = 0; i < 3; i++) {
                 int level = playing ? (int)((tick + i * 2) % 4) + 1 : 2;
-                float x = pt(4 + i * 9), h = pt(5 + level * 5);
+                float x = (getWidth() - pt(23)) / 2f + pt(i * 9), h = pt(5 + level * 5);
                 canvas.drawRoundRect(x, getHeight() - h, x + pt(5), getHeight(), pt(2), pt(2), paint);
             }
             if (playing && isAttachedToWindow() && isShown()) postInvalidateDelayed(240);
         }
     }
 
+    // A second key can arrive before Leanback has laid out the previously requested row.
+    private ListCursor pendingCursor;
+    private final class ListCursor implements Runnable {
+        private final VerticalGridView grid;
+        private int target = RecyclerView.NO_POSITION;
+        private boolean scheduled;
+
+        ListCursor(VerticalGridView grid) {
+            this.grid = grid;
+            grid.setOnKeyInterceptListener(event -> {
+                if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+                int key = event.getKeyCode();
+                boolean vertical = key == KeyEvent.KEYCODE_DPAD_DOWN || key == KeyEvent.KEYCODE_DPAD_UP;
+                boolean horizontal = key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT;
+                if (!vertical && !(horizontal && grid == artistGrid)) {
+                    if (scheduled) { grid.removeCallbacks(this); run(); }
+                    return false;
+                }
+                View focus = grid.findFocus();
+                View row = focus == null ? null : grid.findContainingItemView(focus);
+                int actual = row == null ? RecyclerView.NO_POSITION : grid.getChildAdapterPosition(row);
+                int count = grid.getAdapter().getItemCount();
+                int position = target >= 0 && target < count ? target : actual;
+                if (position < 0 || position >= count) return false;
+                int columns = grid == artistGrid ? 6 : 1;
+                int column = position % columns;
+                int next;
+                if (horizontal) {
+                    artistPreferredColumn = -1;
+                    if (key == KeyEvent.KEYCODE_DPAD_LEFT && column == 0) {
+                        cancel();
+                        root.findViewWithTag("nav-recommend").requestFocus();
+                        return true;
+                    }
+                    if (key == KeyEvent.KEYCODE_DPAD_RIGHT && (column == columns-1 || position == count-1)) return true;
+                    next = position + (key == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1);
+                } else {
+                    if (columns > 1 && artistPreferredColumn < 0) artistPreferredColumn = column;
+                    int start = position - column + (key == KeyEvent.KEYCODE_DPAD_DOWN ? columns : -columns);
+                    if (start < 0) {
+                        if (actual != position) return true;
+                        cancel();
+                        if (grid != artistGrid) return false;
+                        artistPreferredColumn = -1;
+                        root.findViewWithTag("recommend-artists").requestFocus();
+                        return true;
+                    }
+                    if (start >= count) return grid == artistGrid || actual != position;
+                    next = Math.min(start + (columns == 1 ? 0 : artistPreferredColumn), count-1);
+                }
+                pendingCursor = this;
+                target = next;
+                if (!scheduled) {
+                    scheduled = true;
+                    grid.postOnAnimation(this);
+                }
+                return true;
+            });
+            grid.setOnTouchListener((v,event) -> {
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    cancel();
+                    if (grid == artistGrid) artistPreferredColumn = -1;
+                }
+                return false;
+            });
+            grid.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
+                if (target >= 0 && !scheduled && grid.hasFocus()) focusTarget();
+            });
+        }
+
+        private void cancel() {
+            if (pendingCursor == this) pendingCursor = null;
+            if (scheduled) grid.removeCallbacks(this);
+            scheduled = false;
+            target = RecyclerView.NO_POSITION;
+        }
+
+        private boolean focusTarget() {
+            RecyclerView.ViewHolder holder = grid.findViewHolderForAdapterPosition(target);
+            if (holder == null) return false;
+            if (holder.itemView.hasFocus() || holder.itemView.requestFocus()) {
+                cancel();
+                return true;
+            }
+            return false;
+        }
+
+        @Override public void run() {
+            scheduled = false;
+            if (!grid.isAttachedToWindow() || !grid.hasFocus() || !hasWindowFocus() ||
+                    target < 0 || target >= grid.getAdapter().getItemCount()) {
+                cancel();
+                return;
+            }
+            if (!focusTarget()) grid.setSelectedPosition(target);
+        }
+    }
+
+    private SongRowView.Icons songIcons;
     private final class SongAdapter extends RecyclerView.Adapter<SongAdapter.Holder> {
         private final List<CatalogStore.Song> songs;
         private final int width;
+        private String preferredAction = "row-play";
+        private boolean restoringAction;
+
+        // Keep the requested action across rows that temporarily lack it.
+        private boolean focusAction(View row) {
+            View action = row.findViewWithTag(preferredAction);
+            if (action != null && action.getVisibility() != View.VISIBLE &&
+                    ("row-add".equals(preferredAction) || "row-remove".equals(preferredAction))) {
+                action = row.findViewWithTag("row-add".equals(preferredAction) ? "row-remove" : "row-add");
+            }
+            if (action != null && action.getVisibility() == View.VISIBLE && action.requestFocus()) return true;
+            restoringAction = true;
+            try { return row.findViewWithTag("row-play").requestFocus(); }
+            finally { restoringAction = false; }
+        }
+
         SongAdapter(List<CatalogStore.Song> songs, int width) { this.songs = songs; this.width = width; }
         @Override public int getItemCount() { return songs.size(); }
         final class Holder extends RecyclerView.ViewHolder {
-            final TextView main, singer, play, add, top, remove, favorite;
-            final LinearLayout textBlock;
+            final SongRowView row;
+            final View play, add, top, remove, favorite;
             final PlayingIndicator indicator;
             CatalogStore.Song song;
-            Holder(FrameLayout line) {
+            Holder(SongRowView line) {
                 super(line);
-                int actionSize = width < 800 ? 52 : 60;
-                int actionTop = (108 - actionSize) / 2;
-                applySongRowBackground(line, false);
-                play = button(line, "▶", "row-play", 0, actionTop, actionSize, actionSize, 0xff293034, 22,
-                        () -> { if (song != null) playSong(song); }, null);
-                textBlock = new LinearLayout(MainActivity.this);
-                textBlock.setOrientation(LinearLayout.VERTICAL); textBlock.setGravity(Gravity.CENTER_VERTICAL);
-                textBlock.setFocusable(false); textBlock.setOnClickListener(v -> { if (song != null) playSong(song); });
-                main = text("", width < 800 ? 18 : 22, WHITE, false);
-                singer = text("", width < 800 ? 16 : 18, MUTED, false);
-                main.setEllipsize(android.text.TextUtils.TruncateAt.END); singer.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                textBlock.addView(main, new LinearLayout.LayoutParams(-1, pt(29)));
-                LinearLayout.LayoutParams singerParams = new LinearLayout.LayoutParams(-1, pt(25));
-                singerParams.topMargin = pt(3); textBlock.addView(singer, singerParams);
-                add(line, textBlock, 18, 0, 100, 108);
-                add = button(line, "＋", "row-add", 0, actionTop, actionSize, actionSize, 0xff293034, 25,
-                        () -> { if (song != null) { addToQueue(song, false); play.requestFocus(); } }, null);
-                top = button(line, "↑", "row-top", 0, actionTop, actionSize, actionSize, 0xff293034, 25,
-                        () -> { if (song != null) { addToQueue(song, true); play.requestFocus(); } }, null);
-                remove = button(line, "×", "row-remove", 0, actionTop, actionSize, actionSize, 0xff293034, 25,
-                        () -> { if (song != null) { removeFromQueue(song); play.requestFocus(); } }, null);
-                favorite = button(line, "♡", "row-favorite", 0, actionTop, actionSize, actionSize, 0xff293034, 25,
-                        () -> { if (song != null) toggleFavorite(song); }, null);
-                setActionIcon(play, R.drawable.song_action_play, R.drawable.song_action_play_focused);
-                setActionIcon(add, R.drawable.song_action_add, R.drawable.song_action_add_focused);
-                setActionIcon(top, R.drawable.song_action_top, R.drawable.song_action_top_focused);
-                setActionIcon(remove, R.drawable.song_action_remove, R.drawable.song_action_remove_focused);
-                setActionIcon(favorite, R.drawable.song_action_favorite, R.drawable.song_action_favorite_filled);
-                for (TextView b : new TextView[]{play, add, top, remove, favorite}) {
-                    int iconPadding = pt((actionSize - (width < 800 ? 38 : 40)) / 2);
-                    b.setGravity(Gravity.CENTER); b.setPadding(iconPadding, 0, iconPadding, 0);
-                    b.setBackgroundColor(Color.TRANSPARENT);
-                    b.setOnKeyListener((v, key, event) -> handleSongActionKey(this, v, key, event));
-                    b.setOnFocusChangeListener((v, focused) -> {
-                        v.setScaleX(focused ? 1.12f : 1f); v.setScaleY(focused ? 1.12f : 1f);
-                        line.post(() -> applySongRowBackground(line, line.hasFocus()));
+                row = line;
+                play = line.play; add = line.add; top = line.top; remove = line.remove; favorite = line.favorite;
+                play.setOnClickListener(v -> { if (song != null) playSong(song); });
+                line.textBlock.setOnClickListener(v -> play.performClick());
+                add.setOnClickListener(v -> { if (song != null) { play.requestFocus(); addToQueue(song, false); } });
+                top.setOnClickListener(v -> { if (song != null) { play.requestFocus(); addToQueue(song, true); } });
+                remove.setOnClickListener(v -> { if (song != null) { play.requestFocus(); removeFromQueue(song); } });
+                favorite.setOnClickListener(v -> { if (song != null) toggleFavorite(song); });
+                for (View action : line.actions) {
+                    action.setOnKeyListener((v, key, event) -> handleSongActionKey(this, v, key, event));
+                    action.setOnFocusChangeListener((v, focused) -> {
+                        if (focused && !restoringAction) preferredAction = (String) v.getTag();
+                        line.invalidate();
                     });
                 }
-                indicator = new PlayingIndicator(); add(line, indicator, 0, 40, 35, 27);
+                indicator = new PlayingIndicator();
+                add(line, indicator, line.queueX, 41, line.buttonSize, 26);
             }
         }
         @NonNull @Override public Holder onCreateViewHolder(@NonNull android.view.ViewGroup parent, int viewType) {
-            FrameLayout frame = new FrameLayout(MainActivity.this);
+            if (songIcons == null) songIcons = new SongRowView.Icons(MainActivity.this, Math.max(1, pt(46)));
+            SongRowView frame = new SongRowView(MainActivity.this, songIcons, scale, width, FOCUS_SURFACE, WHITE, MUTED) {
+                @Override protected boolean onRequestFocusInDescendants(int direction, android.graphics.Rect rect) {
+                    return focusAction(this);
+                }
+            };
             frame.setLayoutParams(new RecyclerView.LayoutParams(pt(width), pt(108)));
             return new Holder(frame);
         }
-        private void setAction(TextView view, boolean visible) {
-            view.setVisibility(visible ? View.VISIBLE : View.GONE);
-            view.setFocusable(visible); view.setFocusableInTouchMode(visible); view.setClickable(visible);
-        }
-        private void setActionIcon(TextView view, int normalResource, int focusedResource) {
-            StateListDrawable icon = new StateListDrawable();
-            icon.addState(new int[]{android.R.attr.state_focused}, getResources().getDrawable(focusedResource, getTheme()).mutate());
-            icon.addState(new int[]{}, getResources().getDrawable(normalResource, getTheme()).mutate());
-            int size = pt(width < 800 ? 38 : 40);
-            icon.setBounds(0, 0, size, size);
-            icon.setTintList(new ColorStateList(new int[][]{{android.R.attr.state_focused}, {}}, new int[]{0xff57c8ff, 0xff89969e}));
-            view.setText("");
-            view.setCompoundDrawables(icon, null, null, null);
+        private void setAction(View view, boolean visible) {
+            view.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
         }
         @Override public void onBindViewHolder(@NonNull Holder h, int position) {
             CatalogStore.Song song = songs.get(position); h.song = song;
             boolean currentSong = isCurrent(song);
             int queued = songIndex(queue, song);
-            h.main.setText(song.title); h.singer.setText(song.singer);
-            h.singer.setVisibility(song.singer == null || song.singer.trim().isEmpty() ? View.GONE : View.VISIBLE);
-            h.main.setTextColor(currentSong ? 0xffb6d8ed : WHITE);
-            h.textBlock.setContentDescription(song.title + "，" + song.singer);
+            h.row.textBlock.setContentDescription(song.title + "，" + song.singer);
             h.play.setContentDescription("播放 " + song.title + "，" + song.singer);
             setAction(h.add, queueReady && !currentSong && queued < 0);
             setAction(h.top, queueReady && !currentSong && queued >= 0 && queued != firstWaitingIndex());
             setAction(h.remove, queueReady && !currentSong && queued >= 0);
             setAction(h.favorite, favoritesReady);
             boolean starred = songIndex(favorites, song) >= 0;
-            setActionIcon(h.favorite, starred ? R.drawable.song_action_favorite_filled : R.drawable.song_action_favorite,
-                    R.drawable.song_action_favorite_filled);
+            h.row.bind(song.title, song.singer, currentSong ? 0xffb6d8ed : WHITE, starred);
             h.add.setContentDescription("添加 " + song.title);
             h.top.setContentDescription("将 " + song.title + " 排为下一首");
             h.remove.setContentDescription("从已点删除 " + song.title);
             h.favorite.setContentDescription((starred ? "取消收藏 " : "收藏 ") + song.title);
-            h.indicator.setVisibility(currentSong ? View.VISIBLE : View.GONE);
-            int size = width < 800 ? 52 : 60, gap = width < 800 ? 6 : 9;
-            int right = width - 10;
-            if (currentSong) { right -= 35; position(h.indicator, right); right -= gap; }
-            TextView[] actions = {h.favorite, h.remove, h.top, h.add, h.play};
-            for (TextView action : actions) {
-                if (action.getVisibility() == View.VISIBLE) { right -= size; position(action, right); right -= gap; }
-            }
-            FrameLayout.LayoutParams titleParams = (FrameLayout.LayoutParams) h.textBlock.getLayoutParams();
-            titleParams.width = pt(Math.max(1, right - 18)); h.textBlock.setLayoutParams(titleParams);
+            h.indicator.setVisibility(currentSong ? View.VISIBLE : View.INVISIBLE);
             h.indicator.update(currentSong, currentSong && localPlayer.isPlaying());
-        }
-        private void position(View view, int x) {
-            FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) view.getLayoutParams();
-            params.leftMargin = pt(x); view.setLayoutParams(params);
         }
         private boolean handleSongActionKey(Holder holder, View focused, int key, KeyEvent event) {
             if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
@@ -494,10 +593,9 @@ public final class MainActivity extends Activity {
             if (position == RecyclerView.NO_POSITION) return false;
             if (key == KeyEvent.KEYCODE_DPAD_UP && position == 0) {
                 View target = null;
-                if (grid == browseGrid && page.equals("recommend")) target = root.findViewWithTag(showArtists ? "recommend-artists" : "recommend-songs");
-                else if (grid == browseGrid && page.equals("artist")) target = root.findViewWithTag("nav-" + artistOrigin);
+                if (drawer) target = root.findViewWithTag("q-close");
+                else if (grid == browseGrid && page.equals("recommend")) target = root.findViewWithTag(showArtists ? "recommend-artists" : "recommend-songs");
                 else if (grid == browseGrid && page.equals("search")) target = root.findViewWithTag("search-songs");
-                else if (grid == favoriteGrid) target = root.findViewWithTag("nav-my");
                 if (target != null) target.requestFocus();
                 return true;
             }
@@ -506,24 +604,25 @@ public final class MainActivity extends Activity {
                 return true;
             }
             if (key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT) {
-                TextView[] actions = {holder.play, holder.add, holder.top, holder.remove, holder.favorite};
+                View[] actions = holder.row.actions;
                 int current = -1;
                 for (int i = 0; i < actions.length; i++) if (actions[i] == focused) { current = i; break; }
                 int step = key == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1;
                 for (int i = current + step; current >= 0 && i >= 0 && i < actions.length; i += step) {
                     if (actions[i].getVisibility() == View.VISIBLE && actions[i].isFocusable()) {
+                        preferredAction = (String) actions[i].getTag();
                         actions[i].requestFocus();
                         return true;
                     }
                 }
                 if (key == KeyEvent.KEYCODE_DPAD_RIGHT) return true;
             }
-            if (key == KeyEvent.KEYCODE_DPAD_LEFT && focused == holder.play) {
+            if (key == KeyEvent.KEYCODE_DPAD_LEFT && (focused == holder.play || focused == holder.top)) {
                 View target = null;
                 if (drawer) target = root.findViewWithTag("q-close");
                 else if (grid == browseGrid && page.equals("recommend")) target = root.findViewWithTag("nav-recommend");
                 else if (grid == browseGrid && page.equals("artist")) target = root.findViewWithTag("nav-" + artistOrigin);
-                else if (grid == browseGrid && page.equals("search")) target = searchInput;
+                else if (grid == browseGrid && page.equals("search")) target = root.findViewWithTag("nav-search");
                 else if (grid == favoriteGrid) target = root.findViewWithTag("nav-my");
                 else if (grid == homeQueueGrid) {
                     target = root.findViewWithTag("home-recommend");
@@ -535,11 +634,8 @@ public final class MainActivity extends Activity {
             return false;
         }
         @Override public void onViewRecycled(@NonNull Holder h) { h.indicator.update(false, false); super.onViewRecycled(h); }
-        void refreshVisibleIndicators(RecyclerView view) {
-            for (int i = 0; i < view.getChildCount(); i++) {
-                RecyclerView.ViewHolder holder = view.getChildViewHolder(view.getChildAt(i));
-                if (holder instanceof SongAdapter.Holder) ((SongAdapter.Holder) holder).indicator.invalidate();
-            }
+        @Override public void onViewAttachedToWindow(@NonNull Holder holder) {
+            if (holder.indicator.current) holder.indicator.invalidate();
         }
         void updateVisiblePlayback(RecyclerView view) {
             for (int i=0;i<view.getChildCount();i++) {
@@ -587,58 +683,122 @@ public final class MainActivity extends Activity {
         R.drawable.artist_131, R.drawable.artist_132, R.drawable.artist_133, R.drawable.artist_134, R.drawable.artist_135
     };
 
-    private void loadArtistImage(ImageView view, int index) {
-        view.setTag(index);
-        view.setScaleType(ImageView.ScaleType.CENTER_CROP);
+    // Crop to the largest displayed square once, before uploading the cached bitmap.
+    private Bitmap artistBitmap(int index, int side) {
         int id = PORTRAITS[index];
         Bitmap cached = artistImages.get(id);
-        if (cached != null) { displayArtistImage(view, cached, index); return; }
-        view.setImageDrawable(null);
+        if (cached != null) return cached;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeResource(getResources(), id, options);
+        options.inJustDecodeBounds = false;
+        options.inSampleSize = 1;
+        while (Math.min(options.outWidth, options.outHeight) / options.inSampleSize >= 2 * side)
+            options.inSampleSize *= 2;
+        Bitmap source = BitmapFactory.decodeResource(getResources(), id, options);
+        if (source == null) return null;
+        Bitmap square = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888);
+        float factor = (float) side / Math.min(source.getWidth(), source.getHeight());
+        float align = index < 20 && index != 6 ? .5f : .12f;
+        Canvas canvas = new Canvas(square);
+        canvas.translate((side - source.getWidth() * factor) / 2, (side - source.getHeight() * factor) * align);
+        canvas.scale(factor, factor);
+        canvas.drawBitmap(source, 0, 0, new Paint(Paint.FILTER_BITMAP_FLAG));
+        square.prepareToDraw();
+        artistImages.put(id, square);
+        return square;
+    }
+
+    private void loadArtistImage(ImageView view, int index) {
+        view.setTag(index);
+        Bitmap cached = artistImages.get(PORTRAITS[index]);
+        view.setImageBitmap(cached);
+        if (cached != null) return;
+        int side = Math.max(1, pt(205));
         imageIo.execute(() -> {
-            BitmapFactory.Options options = new BitmapFactory.Options();
-            options.inJustDecodeBounds = true;
-            BitmapFactory.decodeResource(getResources(), id, options);
-            options.inJustDecodeBounds = false;
-            options.inSampleSize = options.outWidth >= 480 ? 2 : 1;
-            Bitmap bitmap = BitmapFactory.decodeResource(getResources(), id, options);
-            if (bitmap == null) return;
-            artistImages.put(id,bitmap);
-            view.post(() -> {
-                if (!isFinishing() && !isDestroyed() && Integer.valueOf(index).equals(view.getTag())) displayArtistImage(view, bitmap, index);
+            Bitmap bitmap = artistBitmap(index, side);
+            uiHandler.post(() -> {
+                if (!isDestroyed() && Integer.valueOf(index).equals(view.getTag())) view.setImageBitmap(bitmap);
             });
         });
     }
-    private void displayArtistImage(ImageView view, Bitmap bitmap, int index) {
-        view.setImageBitmap(bitmap);
-        if (index < 20 && index != 6) return;
-        view.setScaleType(ImageView.ScaleType.MATRIX);
-        view.post(() -> {
-            if (!Integer.valueOf(index).equals(view.getTag()) || view.getWidth() == 0 || view.getHeight() == 0) return;
-            float width = view.getWidth(), height = view.getHeight();
-            float factor = Math.max(width / bitmap.getWidth(), height / bitmap.getHeight());
-            float dx = (width - bitmap.getWidth() * factor) / 2f;
-            float dy = (height - bitmap.getHeight() * factor) * 0.12f;
-            android.graphics.Matrix matrix = new android.graphics.Matrix();
-            matrix.setScale(factor, factor); matrix.postTranslate(dx, dy); view.setImageMatrix(matrix);
-        });
+
+    private final class ArtistCard extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final int side = Math.max(1, pt(205));
+        private volatile int index = -1;
+        private android.graphics.BitmapShader portraitShader;
+
+        private void setPortrait(Bitmap image) {
+            portraitShader = image == null ? null : new android.graphics.BitmapShader(image,
+                    android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP);
+            invalidate();
+        }
+
+        ArtistCard() {
+            super(MainActivity.this);
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setTextSize(pt(20));
+            paint.setTypeface(Typeface.DEFAULT_BOLD);
+            setOnFocusChangeListener((v, focused) -> invalidate());
+        }
+
+        void bind(int position) {
+            index = position;
+            setContentDescription(ArtistCatalog.NAMES[position] + "，查看歌曲");
+            setPortrait(artistImages.get(PORTRAITS[position]));
+            if (portraitShader != null) return;
+            imageIo.execute(() -> {
+                if (index != position) return;
+                Bitmap result = artistBitmap(position, side);
+                uiHandler.post(() -> {
+                    if (index == position && !isDestroyed()) {
+                        setPortrait(result);
+                    }
+                });
+            });
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            if (index < 0) return;
+            paint.setColor(isFocused() ? FOCUS_SURFACE : 0xff1b1e20);
+            canvas.drawRoundRect(0, 0, getWidth(), getHeight(), pt(12), pt(12), paint);
+            if (isFocused()) {
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(pt(2));
+                paint.setColor(FOCUS_ACCENT);
+                canvas.drawRoundRect(pt(1), pt(1), getWidth()-pt(1), getHeight()-pt(1), pt(12), pt(12), paint);
+                paint.setStyle(Paint.Style.FILL);
+            }
+            if (portraitShader != null) {
+                canvas.save();
+                canvas.translate(pt(10), pt(10));
+                paint.setShader(portraitShader);
+                canvas.drawRoundRect(0, 0, side, side, pt(10), pt(10), paint);
+                paint.setShader(null);
+                canvas.restore();
+            }
+            paint.setColor(WHITE);
+            canvas.drawText(ArtistCatalog.NAMES[index], getWidth() / 2f,
+                    pt(239) - (paint.ascent() + paint.descent()) / 2f, paint);
+        }
+        void recycle() {
+            index = -1;
+            portraitShader = null;
+        }
     }
+
     private final class ArtistAdapter extends RecyclerView.Adapter<ArtistAdapter.Holder> {
         final class Holder extends RecyclerView.ViewHolder {
-            final FrameLayout card; final ImageView image; final TextView name;
-            Holder(FrameLayout view) {
+            final ArtistCard card;
+            Holder(ArtistCard view) {
                 super(view); card=view;
-                image=new ImageView(MainActivity.this);image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                image.setBackground(shape(0xff30373b,10));image.setClipToOutline(true);add(card,image,10,10,205,205);
-                name=label(card,"",20,WHITE,true,10,220,205,38);name.setGravity(Gravity.CENTER);
                 card.setFocusable(true);card.setFocusableInTouchMode(true);card.setClickable(true);
                 card.setDefaultFocusHighlightEnabled(false);
-                card.setOnKeyListener((v,key,event)->handleArtistKey(this,key,event));
                 card.setOnTouchListener((v,event)->{
                     if(event.getActionMasked()==MotionEvent.ACTION_DOWN) v.requestFocusFromTouch();
                     return false;
                 });
-                card.setBackground(outlined(0xff1b1e20,12,false));
-                card.setOnFocusChangeListener((v,focus)->card.setBackground(outlined(focus?FOCUS_SURFACE:0xff1b1e20,12,focus)));
                 card.setOnClickListener(v->{
                     int position=getBindingAdapterPosition();if(position==RecyclerView.NO_POSITION)return;
                     selectedArtist=position;artistOrigin="recommend";page="artist";startBrowse(ArtistCatalog.NAMES[position],"nav-recommend");
@@ -646,52 +806,16 @@ public final class MainActivity extends Activity {
             }
         }
         @NonNull @Override public Holder onCreateViewHolder(@NonNull android.view.ViewGroup parent,int type) {
-            FrameLayout card=new FrameLayout(MainActivity.this);card.setLayoutParams(new RecyclerView.LayoutParams(pt(225),pt(265)));return new Holder(card);
+            ArtistCard card=new ArtistCard();card.setLayoutParams(new RecyclerView.LayoutParams(pt(225),pt(265)));return new Holder(card);
         }
         @Override public int getItemCount(){return ArtistCatalog.NAMES.length;}
         @Override public void onBindViewHolder(@NonNull Holder holder,int position){
-            holder.name.setText(ArtistCatalog.NAMES[position]);holder.card.setContentDescription(ArtistCatalog.NAMES[position]+"，查看歌曲");
-            loadArtistImage(holder.image,position);
+            holder.card.bind(position);
         }
-        private boolean handleArtistKey(Holder holder, int key, KeyEvent event) {
-            if (event.getAction() != KeyEvent.ACTION_DOWN || artistGrid == null) return false;
-            if (key != KeyEvent.KEYCODE_DPAD_UP && key != KeyEvent.KEYCODE_DPAD_DOWN &&
-                    key != KeyEvent.KEYCODE_DPAD_LEFT && key != KeyEvent.KEYCODE_DPAD_RIGHT) return false;
-            int position = holder.getBindingAdapterPosition();
-            if (position == RecyclerView.NO_POSITION) return true;
-            int row = position / 6, column = position % 6, target = position;
-            if (key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT) {
-                artistPreferredColumn = -1; artistFocusSequence++;
-                if (key == KeyEvent.KEYCODE_DPAD_LEFT && column == 0) {
-                    View nav = root.findViewWithTag("nav-recommend"); if (nav != null) nav.requestFocus();
-                    return true;
-                }
-                if (key == KeyEvent.KEYCODE_DPAD_RIGHT && (column == 5 || position == getItemCount() - 1)) return true;
-                target += key == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1;
-            } else {
-                if (artistPreferredColumn < 0) artistPreferredColumn = column;
-                int nextRow = row + (key == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1);
-                if (nextRow < 0) {
-                    artistPreferredColumn = -1; artistFocusSequence++;
-                    View tab = root.findViewWithTag("recommend-artists"); if (tab != null) tab.requestFocus();
-                    return true;
-                }
-                if (nextRow * 6 >= getItemCount()) return true;
-                target = Math.min(nextRow * 6 + artistPreferredColumn, getItemCount() - 1);
-            }
-            final int wanted = target, sequence = ++artistFocusSequence;
-            final VerticalGridView grid = artistGrid;
-            RecyclerView.ViewHolder visible = grid.findViewHolderForAdapterPosition(wanted);
-            if (visible != null && visible.itemView.requestFocus()) return true;
-            grid.setSelectedPosition(wanted);
-            grid.post(() -> {
-                if (artistGrid != grid || artistFocusSequence != sequence || !page.equals("recommend") || !showArtists || !grid.hasFocus()) return;
-                RecyclerView.ViewHolder next = grid.findViewHolderForAdapterPosition(wanted);
-                if (next != null) next.itemView.requestFocus();
-            });
-            return true;
+        @Override public void onViewRecycled(@NonNull Holder holder) {
+            holder.card.recycle();
+            super.onViewRecycled(holder);
         }
-        @Override public void onViewRecycled(@NonNull Holder holder){holder.image.setTag(null);holder.image.setImageDrawable(null);super.onViewRecycled(holder);}
     }
 
     private final class SearchArtistAdapter extends RecyclerView.Adapter<SearchArtistAdapter.Holder> {
@@ -803,12 +927,43 @@ public final class MainActivity extends Activity {
         if (id.equals(wanted)) desiredFocus = b;
         return b;
     }
+    private final Runnable recoverFocus = () -> {
+        if (!activityStarted || !hasWindowFocus() || isFinishing() || isDestroyed() || micDialog != null) return;
+        if (root.hasFocus() && !root.isFocused()) return;
+        if (drawer) {
+            View close = root.findViewWithTag("q-close");
+            if (close != null) close.requestFocus();
+            return;
+        }
+        if (page.equals("player")) {
+            if (controlsVisible && playerControls != null) {
+                View pause = playerControls.findViewWithTag("pause");
+                if (pause != null) pause.requestFocus();
+            }
+            return;
+        }
+        if (page.equals("detail")) {
+            View add = root.findViewWithTag("add");
+            if (add != null && add.requestFocus()) return;
+        }
+        if (page.equals("search") && searchResults != null) focusSearchResults();
+        if (!root.hasFocus() || root.isFocused()) focusPageContent();
+        if (!root.hasFocus() || root.isFocused()) {
+            View nav = root.findViewWithTag("nav-" + (page.equals("artist") ? artistOrigin : page));
+            if (nav != null) nav.requestFocus();
+        }
+    };
+    private void scheduleFocusRecovery() {
+        uiHandler.removeCallbacks(recoverFocus);
+        uiHandler.post(recoverFocus);
+    }
     private void render(String wanted) {
         if (pendingSidebarTab != null) { uiHandler.removeCallbacks(pendingSidebarTab); pendingSidebarTab = null; }
         if (pendingRecommendTab != null) { uiHandler.removeCallbacks(pendingRecommendTab); pendingRecommendTab = null; }
         if (pendingSearchTab != null) { uiHandler.removeCallbacks(pendingSearchTab); pendingSearchTab = null; }
         micEntry = null;
         homeMics = null;
+        resultsLoading = playbackLoading = null;
         root.removeAllViews(); desiredFocus = null; searchInput=null;searchResults=null;
         browseGrid=null; browseAdapter=null; artistGrid=null; searchArtistGrid=null; favoriteGrid=null; favoriteAdapter=null; browseStatusView=null; browseRetry=null; homeQueue=null; homeQueueGrid=null; homeStatus=null;
         playerControls=null; playerTitleView=null; playerSubtitleView=null; playerStatusView=null; progressText=null; progressFill=null;
@@ -828,7 +983,7 @@ public final class MainActivity extends Activity {
         }
         if (drawer) drawQueue(wanted);
         if (desiredFocus != null) desiredFocus.requestFocus();
-        else if (drawer) root.findFocus();
+        if (!root.hasFocus() || root.isFocused()) scheduleFocusRecovery();
     }
     private void navigate(String target) {
         queryGeneration++;
@@ -894,6 +1049,7 @@ public final class MainActivity extends Activity {
     }
     private boolean focusSongGrid(VerticalGridView grid) {
         if (grid == null || grid.getAdapter() == null || grid.getAdapter().getItemCount() == 0) return false;
+        ((SongAdapter) grid.getAdapter()).preferredAction = "row-play";
         int selected = Math.max(0, grid.getSelectedPosition());
         RecyclerView.ViewHolder holder = grid.findViewHolderForAdapterPosition(selected);
         if (holder != null) {
@@ -929,9 +1085,12 @@ public final class MainActivity extends Activity {
         } else {
             ImageView art=new ImageView(this); art.setImageResource(R.drawable.stage); art.setScaleType(ImageView.ScaleType.CENTER_CROP);
             add(root,art,310,150,900,506);
-            label(root,playingSong==null?"舞台已经准备好":"正在准备演唱",32,WHITE,true,360,299,800,55).setGravity(Gravity.CENTER);
-            label(root,playingSong==null?"选择一首想唱的歌":playbackStatus,21,0xffd0d9d4,false,360,362,800,40).setGravity(Gravity.CENTER);
+            if (playingSong == null) {
+                label(root,"舞台已经准备好",32,WHITE,true,360,299,800,55).setGravity(Gravity.CENTER);
+                label(root,"选择一首想唱的歌",21,0xffd0d9d4,false,360,362,800,40).setGravity(Gravity.CENTER);
+            }
         }
+        playbackLoading = loadingCard(root, 760, 403, playbackStatus == null);
         if(playingSong==null) {
             button(root,"搜索歌曲","home-search",584,440,165,62,0xff42677e,21,()->navigate("search"),wanted).setGravity(Gravity.CENTER);
             button(root,"浏览推荐","home-recommend",771,440,165,62,0xe52c333f,21,()->{showArtists=false;navigate("recommend");},wanted).setGravity(Gravity.CENTER);
@@ -971,6 +1130,15 @@ public final class MainActivity extends Activity {
         View.OnKeyListener toPanel = (v,key,event)->{
             if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
             if (key == KeyEvent.KEYCODE_DPAD_DOWN) return code.requestFocus();
+            if (key == KeyEvent.KEYCODE_DPAD_UP) {
+                View video = root.findViewWithTag("home-video");
+                if (video != null) video.requestFocus();
+                return true;
+            }
+            if (key == KeyEvent.KEYCODE_DPAD_RIGHT && controls[controls.length-1].equals(v.getTag())) {
+                focusSongGrid(homeQueueGrid);
+                return true;
+            }
             return key == KeyEvent.KEYCODE_DPAD_LEFT && v == first && nav.requestFocus();
         };
         for (String tag : controls) root.findViewWithTag(tag).setOnKeyListener(toPanel);
@@ -989,12 +1157,15 @@ public final class MainActivity extends Activity {
         VerticalGridView grid = new VerticalGridView(this);
         grid.setDefaultFocusHighlightEnabled(false);
         grid.setNumColumns(1); grid.setHasFixedSize(true); grid.setItemViewCacheSize(8);
+        grid.setItemAnimator(null);
+        grid.getRecycledViewPool().setMaxRecycledViews(0, 10);
+        grid.setWindowAlignment(VerticalGridView.WINDOW_ALIGN_LOW_EDGE);
         grid.setClipChildren(false); grid.setClipToPadding(false);
         SongAdapter adapter = new SongAdapter(songs, width); grid.setAdapter(adapter);
+        new ListCursor(grid);
         if (pageable) { browseGrid = grid; browseAdapter = adapter; }
         grid.addOnScrollListener(new RecyclerView.OnScrollListener() {
             @Override public void onScrolled(@NonNull RecyclerView view, int dx, int dy) {
-                adapter.refreshVisibleIndicators(view);
                 if (!pageable || dy <= 0 || browseLoading || !browseHasMore) return;
                 int last = -1;
                 for (int i = 0; i < view.getChildCount(); i++) last = Math.max(last, view.getChildAdapterPosition(view.getChildAt(i)));
@@ -1015,11 +1186,14 @@ public final class MainActivity extends Activity {
         }
         final int previousPosition = position;
         homeQueue.removeAllViews();
+        homeQueueGrid = null;
         ArrayList<CatalogStore.Song> waiting = new ArrayList<>();
         for (CatalogStore.Song song : queue) if (!isCurrent(song)) waiting.add(song);
         label(homeQueue, "已点列表  " + waiting.size() + " 首待唱", 25, WHITE, true, 25, 20, 570, 55);
         if (waiting.isEmpty()) {
-            label(homeQueue, queueReady ? "暂无待唱歌曲" : "正在恢复已点列表…", 23, MUTED, false, 150, 315, 390, 55);
+            if (!queueReady && !queueFailed) { loadingCard(homeQueue, 310, 400, true); return; }
+            label(homeQueue, queueFailed ? "已点列表读取失败" : "暂无待唱歌曲", 23, MUTED, false, 150, 315, 390, 55);
+            if (queueFailed) return;
             label(homeQueue, "在推荐页选择 ＋ 加入列表", 18, MUTED, false, 130, 365, 410, 40);
             if (hadFocus) { View nav = root.findViewWithTag("nav-home"); if (nav != null) nav.requestFocus(); }
             return;
@@ -1039,7 +1213,8 @@ public final class MainActivity extends Activity {
         browseIsSearchData = page.equals("search");
         browseQuery = value == null ? "" : value.trim();
         browseSongs.clear(); browseNextPage = 1; browseLoading = false; browseHasMore = true;
-        browseMessage = page.equals("search") && browseQuery.isEmpty() ? "输入歌名或歌手开始搜索" : "正在加载…";
+        waitingForSearch = false;
+        browseMessage = page.equals("search") && browseQuery.isEmpty() ? "输入歌名或歌手开始搜索" : "";
         if (page.equals("search") && searchResults != null) drawSearchResults(wanted); else render(wanted);
         if (!(page.equals("search") && browseQuery.isEmpty())) loadBrowsePage();
     }
@@ -1055,7 +1230,7 @@ public final class MainActivity extends Activity {
         if (browseLoading || !browseHasMore) return;
         final int generation = queryGeneration, requestedPage = browseNextPage;
         final String requestedQuery = browseQuery, requestedScreen = page;
-        browseLoading = true; browseMessage = "正在加载…"; updateBrowseStatus();
+        browseLoading = true; browseMessage = ""; updateBrowseStatus();
         io.execute(() -> {
             List<CatalogStore.Song> result = new ArrayList<>(); boolean live = true;
             try { result = KugouSource.fetch(requestedQuery, requestedPage, 30); catalog.saveKugou(result); }
@@ -1087,6 +1262,8 @@ public final class MainActivity extends Activity {
         });
     }
     private void updateBrowseStatus() {
+        if (resultsLoading != null) resultsLoading.setLoading(browseSongs.isEmpty() &&
+                (browseLoading || (page.equals("search") && waitingForSearch)));
         if (browseStatusView != null) browseStatusView.setText(browseMessage);
         boolean failed = !browseLoading && (browseMessage.contains("失败") || browseMessage.contains("网络不可用"));
         boolean bottomNotice = !browseSongs.isEmpty() && !browseLoading && !browseMessage.isEmpty();
@@ -1116,12 +1293,23 @@ public final class MainActivity extends Activity {
         browsePanelHeight=height;
         browseGrid=songGrid(browseSongs,width-20,true);
         add(parent,browseGrid,0,0,width-20,height);
+        resultsLoading = loadingCard(parent, width / 2, height / 2, false);
         browseStatusView=label(parent,browseMessage,18,MUTED,false,0,0,width-230,50);
         browseRetry=button(parent,"↻ 重试","browse-retry",width-180,0,165,50,0xff354046,18,()->{
             browseHasMore=true; loadBrowsePage();
         },wanted);
         updateBrowseStatus();
     }
+    private boolean moveTab(View current, int key, View first, View second, String nav) {
+        if (key == KeyEvent.KEYCODE_DPAD_LEFT) {
+            if (current == second) first.requestFocus();
+            else root.findViewWithTag(nav).requestFocus();
+        } else if (key == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            if (current == first) second.requestFocus();
+        } else return false;
+        return true;
+    }
+
     private void recommend(String wanted) {
         heading("推荐", "发现喜欢的歌曲和歌手");
         TextView songsTab=button(root,"热门歌曲","recommend-songs",310,240,180,60,showArtists?0xff101019:0xff262f36,21,
@@ -1131,7 +1319,9 @@ public final class MainActivity extends Activity {
         configureRecommendTab(songsTab, false);
         configureRecommendTab(artistsTab, true);
         View.OnKeyListener enterList=(v,key,event)->{
-            if (event.getAction() != KeyEvent.ACTION_DOWN || key != KeyEvent.KEYCODE_DPAD_DOWN) return false;
+            if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+            if (key == KeyEvent.KEYCODE_DPAD_UP) return true;
+            if (key != KeyEvent.KEYCODE_DPAD_DOWN) return moveTab(v, key, songsTab, artistsTab, "nav-recommend");
             boolean artists = v == artistsTab;
             if (artists != showArtists) {
                 selectRecommendTab(artists);
@@ -1142,10 +1332,13 @@ public final class MainActivity extends Activity {
         songsTab.setOnKeyListener(enterList); artistsTab.setOnKeyListener(enterList);
         if (showArtists) {
             VerticalGridView grid = new VerticalGridView(this); artistGrid=grid; grid.setNumColumns(6); grid.setHasFixedSize(true);
-            artistPreferredColumn = -1; artistFocusSequence++;
+            artistPreferredColumn = -1;
             grid.setDefaultFocusHighlightEnabled(false);
+            grid.setItemAnimator(null);
+            grid.getRecycledViewPool().setMaxRecycledViews(0, 18);
             grid.setHorizontalSpacing(pt(15)); grid.setVerticalSpacing(pt(15)); grid.setItemViewCacheSize(12);
             grid.setClipChildren(false); grid.setClipToPadding(false); grid.setAdapter(new ArtistAdapter());
+            new ListCursor(grid);
             add(root,grid,310,335,1550,790);
             if ("artist-return".equals(wanted) && selectedArtist >= 0) grid.post(() -> {
                 if (artistGrid == grid && page.equals("recommend")) { grid.setSelectedPosition(selectedArtist); grid.requestFocus(); }
@@ -1217,8 +1410,10 @@ public final class MainActivity extends Activity {
                 queryGeneration++; browseLoading=false; browseHasMore=false; browseIsSearchData=false;
                 browseSongs.clear(); browseQuery=""; searchArtistMatches.clear(); searchArtistQuery="";
                 boolean empty=query.trim().isEmpty();
-                browseMessage=empty?"输入歌名或歌手开始搜索":"正在搜索…";
-                searchArtistMessage=empty?"输入歌手名或拼音开始搜索":"正在搜索…";
+                waitingForSearch = !empty;
+                loadingArtists = false;
+                browseMessage=empty?"输入歌名或歌手开始搜索":"";
+                searchArtistMessage=empty?"输入歌手名或拼音开始搜索":"";
                 if (pendingSearchInput!=null) { uiHandler.removeCallbacks(pendingSearchInput); pendingSearchInput=null; }
                 if (searchResults!=null) drawSearchResults("");
                 if (!empty) {
@@ -1241,7 +1436,11 @@ public final class MainActivity extends Activity {
                 ()->selectSearchTab(true),wanted);
         configureSearchTab(songsTab,false); configureSearchTab(artistsTab,true);
         View.OnKeyListener toTabs=(v,key,event)->{
-            if (event.getAction()!=KeyEvent.ACTION_DOWN || key!=KeyEvent.KEYCODE_DPAD_DOWN) return false;
+            if (event.getAction()!=KeyEvent.ACTION_DOWN) return false;
+            if (key==KeyEvent.KEYCODE_DPAD_UP) return true;
+            if (v==searchButton && key==KeyEvent.KEYCODE_DPAD_RIGHT) return true;
+            if (v==searchButton && key==KeyEvent.KEYCODE_DPAD_LEFT) return searchInput.requestFocus();
+            if (key!=KeyEvent.KEYCODE_DPAD_DOWN) return false;
             View tab=root.findViewWithTag(searchArtistsMode?"search-artists":"search-songs"); if (tab!=null) tab.requestFocus();
             return true;
         };
@@ -1262,7 +1461,7 @@ public final class MainActivity extends Activity {
                 else focusSearchResults();
                 return true;
             }
-            return false;
+            return moveTab(v, key, songsTab, artistsTab, "nav-search");
         };
         songsTab.setOnKeyListener(tabKeys); artistsTab.setOnKeyListener(tabKeys);
         searchResults=new FrameLayout(this);
@@ -1288,7 +1487,7 @@ public final class MainActivity extends Activity {
         tab.setTextColor(new ColorStateList(new int[][]{{android.R.attr.state_focused}, {android.R.attr.state_activated}, {}},
                 new int[]{FOCUS_ACCENT, FOCUS_ACCENT, 0xff969696}));
         tab.setOnFocusChangeListener((v,focused)->{
-            tab.setBackground(outlined(focused?FOCUS_SURFACE:selected?0xff262f36:0xff101019,10,focused));
+            updateSearchTabSurface(tab);
             if (pendingSearchTab!=null) { uiHandler.removeCallbacks(pendingSearchTab); pendingSearchTab=null; }
             if (focused && searchArtistsMode!=artists) {
                 pendingSearchTab=()->{
@@ -1299,19 +1498,32 @@ public final class MainActivity extends Activity {
             }
         });
     }
+    private void updateSearchTabSurface(TextView tab) {
+        int color = tab.hasFocus() ? FOCUS_SURFACE : tab.isActivated() ? 0xff262f36 : 0xff101019;
+        tab.setBackground(outlined(color, 10, tab.hasFocus()));
+    }
     private void selectSearchTab(boolean artists) {
         if (pendingSearchTab!=null) { uiHandler.removeCallbacks(pendingSearchTab); pendingSearchTab=null; }
         if (!page.equals("search") || searchArtistsMode==artists) return;
         if (pendingSearchInput!=null) { uiHandler.removeCallbacks(pendingSearchInput); pendingSearchInput=null; }
-        hideKeyboard(); queryGeneration++; browseLoading=false;
+        hideKeyboard(); queryGeneration++;
+        if (browseLoading && browseSongs.isEmpty()) browseIsSearchData = false;
+        if (loadingArtists) searchArtistQuery = "";
+        browseLoading = loadingArtists = waitingForSearch = false;
         if (browseIsSearchData && !browseSongs.isEmpty()) browseMessage="";
         searchArtistsMode=artists;
-        render(artists?"search-artists":"search-songs");
+        TextView songsTab = root.findViewWithTag("search-songs");
+        TextView artistsTab = root.findViewWithTag("search-artists");
+        songsTab.setActivated(!artists);
+        artistsTab.setActivated(artists);
+        (artists ? artistsTab : songsTab).requestFocus();
+        updateSearchTabSurface(songsTab);
+        updateSearchTabSurface(artistsTab);
         String current=query.trim();
-        if (current.isEmpty()) return;
-        boolean ready=artists ? current.equals(searchArtistQuery) && !searchArtistMessage.contains("正在")
-                : browseIsSearchData && current.equals(browseQuery) && !browseMessage.contains("正在");
-        if (!ready) requestSearch("");
+        boolean ready=artists ? current.equals(searchArtistQuery)
+                : browseIsSearchData && current.equals(browseQuery);
+        if (current.isEmpty() || ready) drawSearchResults("");
+        else requestSearch("");
     }
     private void drawSearchResults(String wanted) {
         if(searchResults==null)return;
@@ -1323,6 +1535,7 @@ public final class MainActivity extends Activity {
         grid.setDefaultFocusHighlightEnabled(false); grid.setNumColumns(1); grid.setHasFixedSize(true); grid.setItemViewCacheSize(8);
         grid.setClipChildren(false); grid.setClipToPadding(false); grid.setAdapter(new SearchArtistAdapter());
         add(searchResults,grid,0,0,1530,795);
+        resultsLoading = loadingCard(searchResults, 775, 397, waitingForSearch || loadingArtists);
         searchArtistStatus=label(searchResults,searchArtistMessage,18,MUTED,false,0,0,1300,50);
         searchArtistStatus.setVisibility(searchArtistMatches.isEmpty()?View.VISIBLE:View.INVISIBLE);
     }
@@ -1332,13 +1545,17 @@ public final class MainActivity extends Activity {
         if (requested.isEmpty()) return;
         if (!searchArtistsMode) { startBrowse(requested,wanted); return; }
         final int generation=++queryGeneration;
-        searchArtistQuery=requested; searchArtistMatches.clear(); searchArtistMessage="正在搜索…"; drawSearchResults("");
+        waitingForSearch=false;
+        loadingArtists=true;
+        searchArtistQuery=requested; searchArtistMatches.clear(); searchArtistMessage=""; drawSearchResults("");
         artistSearchIo.execute(()->{
             List<Integer> result; boolean ok=true;
             try { result=ArtistCatalog.search(requested); } catch (Exception error) { result=new ArrayList<>(); ok=false; }
             final List<Integer> matches=result; final boolean success=ok;
             runOnUiThread(()->{
                 if (isFinishing() || isDestroyed() || generation!=queryGeneration || !page.equals("search") || !searchArtistsMode || !requested.equals(query.trim())) return;
+                loadingArtists = false;
+                if (resultsLoading != null) resultsLoading.setLoading(false);
                 searchArtistMatches.clear(); searchArtistMatches.addAll(matches);
                 searchArtistMessage=success?(matches.isEmpty()?"没有找到已收录的歌手":""):"歌手资料读取失败，请按搜索重试";
                 if (searchArtistGrid!=null && searchArtistGrid.getAdapter()!=null) searchArtistGrid.getAdapter().notifyDataSetChanged();
@@ -1388,12 +1605,13 @@ public final class MainActivity extends Activity {
         label(root, meta.toString(), 22, MUTED, false, 1040, 320, 760, 38);
         int videoColor = media.videoStatus == SongMedia.Status.AVAILABLE && !media.videoPlaybackVerified
                 ? MUTED : statusColor(media.videoStatus, resolving);
-        label(root, "视频：" + (resolving ? "正在查询在线 MV…" : media.videoText()), 19, videoColor, false, 1040, 370, 810, 34);
+        if (resolving) loadingCard(root, 650, 475, true);
+        else label(root, "视频：" + media.videoText(), 19, videoColor, false, 1040, 370, 810, 34);
         detailLyricsView=label(root, "歌词：" + media.lyricsText(), 19, statusColor(media.lyricsStatus, false), false, 1040, 404, 810, 34);
         label(root, "伴奏：" + media.vocalText(), 19, statusColor(media.vocalStatus, false), false, 1040, 438, 810, 34);
         detailSingableView=label(root, media.singableText(), 19, 0xffe7d8ff, false, 1040, 476, 810, 34);
         button(root, "＋ 点这首歌", "add", 1040, 534, 220, 62, 0xff78619a, 22, () -> {
-            if (!queueReady) { toast("已点列表正在恢复，请稍后再试"); return; }
+            if (!queueReady) { if (queueFailed) toast("已点列表读取失败"); return; }
             boolean exists=false; for(CatalogStore.Song s:queue) if(s.key().equals(song.key())) exists=true;
             if (!exists) { queue.add(song); persistQueue(); }
             render("add"); toast(exists ? "已在已点列表中" : "已加入已点");
@@ -1425,7 +1643,9 @@ public final class MainActivity extends Activity {
     private void my(String wanted) {
         heading("我的", "收藏的歌曲");
         if (favorites.isEmpty()) {
-            label(root,favoritesReady?"还没有收藏的歌曲":"正在恢复收藏…",26,MUTED,false,600,400,800,60);
+            if (!favoritesReady && !favoritesFailed) { loadingCard(root, 1085, 600, true); return; }
+            label(root,favoritesFailed?"收藏读取失败":"还没有收藏的歌曲",26,MUTED,false,600,400,800,60);
+            if (favoritesFailed) return;
             label(root,"选择歌曲右侧的 ♡ 即可收藏",19,MUTED,false,600,470,800,40);
         } else {
             favoriteGrid=songGrid(favorites,1510,false);favoriteAdapter=(SongAdapter)favoriteGrid.getAdapter();
@@ -1435,8 +1655,20 @@ public final class MainActivity extends Activity {
     private void settings(String wanted) {
         heading("设置", "声音、播放和曲库");
         String[] rows={"手机麦克风        扫码连接", "播放设置        原唱 / 伴唱", "关于", "图片署名"};
-        for(int i=0;i<rows.length;i++) button(root, rows[i], "setting-"+i, 310, 245+i*105, 1550, 88,
-                0xff25242e, 22, i==0?this::showMic:i==3?this::showArtistCredits:() -> toast("暂不可用"), wanted);
+        for (int i=0; i<rows.length; i++) {
+            final int index = i;
+            button(root, rows[i], "setting-"+i, 310, 245+i*105, 1550, 88,
+                0xff25242e, 22, i==0?this::showMic:i==3?this::showArtistCredits:() -> toast("暂不可用"), wanted)
+                .setOnKeyListener((v,key,event) -> {
+                    if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+                    if (key == KeyEvent.KEYCODE_DPAD_LEFT) return root.findViewWithTag("nav-settings").requestFocus();
+                    if (key == KeyEvent.KEYCODE_DPAD_RIGHT) return true;
+                    if (key != KeyEvent.KEYCODE_DPAD_UP && key != KeyEvent.KEYCODE_DPAD_DOWN) return false;
+                    int next = index + (key == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1);
+                    if (next >= 0 && next < rows.length) root.findViewWithTag("setting-"+next).requestFocus();
+                    return true;
+                });
+        }
     }
 
     private String micLabel() {
@@ -1628,7 +1860,7 @@ public final class MainActivity extends Activity {
                 enterPlayer(song, "视频不可用：" + (media.videoFailDetail.isEmpty() ? "文件无法访问，请重新选择" : media.videoFailDetail),automatic);
                 return;
             }
-            enterPlayer(song, "正在验证本地视频…",automatic);
+            enterPlayer(song, null, automatic);
             verifyLocalDocument(song, media, token, true);
             return;
         }
@@ -1636,18 +1868,18 @@ public final class MainActivity extends Activity {
             if (isFresh(media)) {
                 playingSong = song;
                 playingMedia = media;
-                playbackStatus = "正在准备在线视频…";
+                playbackStatus = null;
                 localPlayer.openNetwork(media.videoRef);
                 if (automatic && !page.equals("player")) refreshPlaybackPresentation();
                 else { page = "player"; drawer = false; controlsVisible = true; render("pause"); }
             } else {
-                enterPlayer(song, "正在刷新在线 MV 地址…",automatic);
+                enterPlayer(song, null, automatic);
                 resolveOnlineInternal(song, token, true);
             }
             return;
         }
         if (media.videoStatus == SongMedia.Status.TEMPORARY_FAILURE && retryTemporary) {
-            enterPlayer(song, "正在重试查询视频…",automatic);
+            enterPlayer(song, null, automatic);
             resolveOnlineInternal(song, token, true);
             return;
         }
@@ -1657,7 +1889,7 @@ public final class MainActivity extends Activity {
             return;
         }
         // 待确认：先向在线来源查询一次，成功则直接开始播放
-        enterPlayer(song, "正在查询在线 MV…",automatic);
+        enterPlayer(song, null, automatic);
         resolveOnlineInternal(song, token, true);
     }
 
@@ -1698,7 +1930,7 @@ public final class MainActivity extends Activity {
                 if (playWhenReady && playingSong == song) {
                     if (ok) {
                         playingMedia = media;
-                        playbackStatus = "正在准备在线视频…";
+                        playbackStatus = null;
                         localPlayer.openNetwork(media.videoRef);
                         refreshPlaybackPresentation();
                     } else {
@@ -1775,7 +2007,7 @@ public final class MainActivity extends Activity {
                 persistMedia(media);
                 if (playIfOk) {
                     playingMedia = media;
-                    playbackStatus = "正在准备本地视频…";
+                    playbackStatus = null;
                     localPlayer.openDocument(uri);
                     refreshPlaybackPresentation();
                 } else if (page.equals("detail") && current == song) render("add");
@@ -1902,6 +2134,7 @@ public final class MainActivity extends Activity {
         lyricView.setPadding(pt(20),pt(8),pt(20),pt(8)); lyricView.setBackground(shape(0x99090910,12));
         lyricView.setVisibility(View.GONE); add(root,lyricView,260,570,1400,100);
         updateLyricLine(localPlayer.positionMs());
+        playbackLoading = loadingCard(root, 960, 540, playbackStatus == null);
         playerControls=new FrameLayout(this);add(root,playerControls,0,0,1920,1080);
         View scrim=new View(this);
         scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -1955,6 +2188,7 @@ public final class MainActivity extends Activity {
     }
     /** 只更新播放页里的文字，不重建页面（重建会替换 SurfaceView 并打断当前画面）。 */
     private void updatePlayerStatusInPlace() {
+        if (playbackLoading != null) playbackLoading.setLoading(playbackStatus == null);
         if (playerStatusView != null && page.equals("player")) {
             playerStatusView.setText(playbackStatus);
             playerStatusView.setTextColor(playbackStatusColor());
@@ -1974,8 +2208,8 @@ public final class MainActivity extends Activity {
     private void handlePlayerPhase(PlaybackPhase phase, PlaybackFailure failure) {
         if (isFinishing() || phase == null) return;
         switch (phase) {
-            case PREPARING: playbackStatus = "正在准备视频…"; break;
-            case BUFFERING: playbackStatus = "缓冲中…"; break;
+            case PREPARING: playbackStatus = null; break;
+            case BUFFERING: playbackStatus = null; break;
             case PLAYING:
                 playbackStatus = "正在播放";
                 if (playingMedia != null) playingMedia.videoPlaybackVerified = true;
@@ -2038,11 +2272,11 @@ public final class MainActivity extends Activity {
             playSong(playingSong, true);
             return;
         }
-        if (localPlayer.isPreparing()) { toast("视频正在准备，请稍后再试"); return; }
+        if (localPlayer.isPreparing()) return;
         if (!localPlayer.restart()) toast("请先选择歌曲或本地视频");
     }
     private void skipToNext() {
-        if (!queueReady) { toast("已点列表正在恢复，请稍后再试"); return; }
+        if (!queueReady) { if (queueFailed) toast("已点列表读取失败"); return; }
         if (!advanceQueue(false)) toast("已点列表没有下一首");
     }
     /** Keep failed entries for an explicit retry, but do not loop over them automatically. */
@@ -2166,7 +2400,7 @@ public final class MainActivity extends Activity {
                 playingSong=null;playingMedia=null;
                 mediaGeneration++;
                 localPlayer.clearSource();
-                playbackStatus="正在准备本地视频…";
+                playbackStatus = null;
                 localPlayer.openDocument(uri);
                 page="player"; drawer=false; controlsVisible=true; render("pause");
             }
@@ -2185,26 +2419,13 @@ public final class MainActivity extends Activity {
 
     // ---- 已点队列 ----
 
-    private static String queueActionLabel(SongMedia media, boolean resolving) {
-        if (resolving) return "查询中…";
-        if (media == null) return "▶ 播放";
-        switch (media.videoStatus) {
-            case AVAILABLE: return "▶ 播放";
-            case TEMPORARY_FAILURE: return "↻ 重试播放";
-            case UNAVAILABLE: return "查看原因";
-            default: return "▶ 解析播放";
-        }
-    }
     private void drawQueue(String wanted) {
         if(page.equals("player") && playerControls!=null) {
             for(int i=0;i<playerControls.getChildCount();i++) {
                 View child=playerControls.getChildAt(i);if(child.getTag() instanceof String) child.setFocusable(false);
             }
         }
-        for (int i=0; i<root.getChildCount(); i++) {
-            View child = root.getChildAt(i);
-            if (child.isFocusable()) child.setFocusable(false);
-        }
+        drawerGrid = null;
         View shade = new View(this);
         queueShade=shade;
         shade.setBackgroundColor(0x66000000); shade.setClickable(true);
@@ -2216,25 +2437,35 @@ public final class MainActivity extends Activity {
         for (CatalogStore.Song song : queue) if (!isCurrent(song)) waiting.add(song);
         label(layer, "☷  待唱歌曲  " + waiting.size(), 29, WHITE, true, 38, 35, 480, 55);
         label(layer, "当前演唱在播放页展示", 18, MUTED, false, 38, 100, 550, 35);
-        if(waiting.isEmpty()) label(layer,"还没有待唱歌曲",21,MUTED,false,38,175,500,60);
+        if (!queueReady && !queueFailed) loadingCard(layer, 317, 540, true);
+        else if(waiting.isEmpty()) label(layer,queueFailed ? "已点列表读取失败" : "还没有待唱歌曲",21,MUTED,false,38,175,500,60);
         else {
             VerticalGridView grid = songGrid(waiting, 585, false);
+            drawerGrid = grid;
             add(layer, grid, 25, 160, 585, 800);
             if ("q-first".equals(wanted)) desiredFocus = grid;
         }
         TextView close=button(layer,"×","q-close",535,30,64,64,0xff302c3a,30,this::closeQueue,wanted);
+        close.setOnKeyListener((v,key,event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+            if (key == KeyEvent.KEYCODE_DPAD_DOWN) focusSongGrid(drawerGrid);
+            return key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN ||
+                    key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT;
+        });
         close.setGravity(Gravity.CENTER);close.setPadding(0,0,0,0);close.setContentDescription("关闭已点列表");
         if(waiting.isEmpty() && "q-first".equals(wanted)) desiredFocus=close;
     }
     private void openQueue() {
+        cancelSidebarTab();
+        if (pendingSearchTab != null) uiHandler.removeCallbacks(pendingSearchTab);
+        if (pendingRecommendTab != null) uiHandler.removeCallbacks(pendingRecommendTab);
+        beforeQueue = root.findFocus();
         drawer=true;uiHandler.removeCallbacks(hideControls);
-        if(page.equals("player")) {
-            controlsBeforeQueue=controlsVisible;desiredFocus=null;drawQueue("q-first");
-            if(desiredFocus!=null) desiredFocus.requestFocus();
-        } else render("q-first");
+        controlsBeforeQueue=controlsVisible;
+        desiredFocus=null;drawQueue("q-first");
+        if(desiredFocus!=null) desiredFocus.requestFocus();
     }
     private void redrawQueue(String wanted) {
-        if(!page.equals("player")) {render(wanted);return;}
         if(queueShade!=null) root.removeView(queueShade);
         if(queuePanel!=null) root.removeView(queuePanel);
         desiredFocus=null;drawQueue(wanted);
@@ -2242,10 +2473,22 @@ public final class MainActivity extends Activity {
     }
     private void closeQueue() {
         drawer=false;
-        if(!page.equals("player")) {render("queue");return;}
         if(queueShade!=null) root.removeView(queueShade);
         if(queuePanel!=null) root.removeView(queuePanel);
-        queueShade=null;queuePanel=null;
+        queueShade=null;queuePanel=null;drawerGrid=null;
+        View previousFocus = beforeQueue;
+        beforeQueue = null;
+        if (!page.equals("player")) {
+            if (previousFocus != null && previousFocus.isAttachedToWindow() && previousFocus.isShown()
+                    && previousFocus.requestFocus()) return;
+            if (page.equals("home") && focusSongGrid(homeQueueGrid)) return;
+            focusPageContent();
+            if (root.findFocus() == null || root.isFocused()) {
+                View nav = root.findViewWithTag("nav-" + page);
+                if (nav != null) nav.requestFocus();
+            }
+            return;
+        }
         if(playerControls!=null) {
             for(int i=0;i<playerControls.getChildCount();i++) {
                 View child=playerControls.getChildAt(i);
@@ -2274,11 +2517,19 @@ public final class MainActivity extends Activity {
         if (target == null || page.equals(target) || (page.equals("artist") && target.equals(artistOrigin))) return;
         pendingSidebarTab = () -> {
             pendingSidebarTab = null;
-            if (!drawer && micDialog == null && target.equals(focusedSidebarTarget())) navigate(target);
+            if (hasWindowFocus() && !drawer && micDialog == null && target.equals(focusedSidebarTarget())) navigate(target);
         };
         uiHandler.postDelayed(pendingSidebarTab, 200);
     }
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            if (sidebarRightDownTime == event.getDownTime()) {
+                if (event.getAction() == KeyEvent.ACTION_UP) sidebarRightDownTime = -1L;
+                return true;
+            }
+            if (!drawer && event.getAction() == KeyEvent.ACTION_DOWN && focusedSidebarTarget() != null)
+                sidebarRightDownTime = event.getDownTime();
+        }
         if(event.getAction()==KeyEvent.ACTION_DOWN && page.equals("player") && !drawer) {
             int key=event.getKeyCode();
             boolean navigation=key==KeyEvent.KEYCODE_DPAD_CENTER || key==KeyEvent.KEYCODE_ENTER ||
@@ -2321,8 +2572,12 @@ public final class MainActivity extends Activity {
         return super.dispatchKeyEvent(event);
     }
     @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (keyCode==KeyEvent.KEYCODE_MENU) {if(drawer)closeQueue();else openQueue();return true;}
+        if (keyCode==KeyEvent.KEYCODE_MENU) {
+            if (event.getRepeatCount()==0) { if(drawer)closeQueue();else openQueue(); }
+            return true;
+        }
         if (keyCode==KeyEvent.KEYCODE_BACK) {
+            if (event.getRepeatCount() > 0) return true;
             if(drawer) closeQueue();
             else if(page.equals("artist")){
                 queryGeneration++;
@@ -2345,10 +2600,26 @@ public final class MainActivity extends Activity {
         }
         return super.onKeyDown(keyCode,event);
     }
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) {
+            if (root != null) scheduleFocusRecovery();
+        } else {
+            uiHandler.removeCallbacks(recoverFocus);
+            if (pendingCursor != null) pendingCursor.cancel();
+            sidebarRightDownTime = sidebarMoveDownTime = sidebarActivateDownTime = -1L;
+            sidebarActivateTarget = null;
+            cancelSidebarTab();
+            if (pendingRecommendTab != null) uiHandler.removeCallbacks(pendingRecommendTab);
+            if (pendingSearchTab != null) uiHandler.removeCallbacks(pendingSearchTab);
+            pendingRecommendTab = pendingSearchTab = null;
+        }
+    }
     @Override protected void onStart() {
         super.onStart();
         activityStarted=true;
         if (homeMics != null && micSession == null && !pairingStopped) startMic();
+        if (waitingForSearch && pendingSearchInput == null && page.equals("search")) requestSearch("");
     }
     @Override protected void onStop() {
         activityStarted=false;

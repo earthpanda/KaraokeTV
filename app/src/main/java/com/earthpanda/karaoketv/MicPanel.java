@@ -26,6 +26,7 @@ final class MicPanel extends FrameLayout {
     private final Consumer<MicRoster.Seat> remove;
     private final TextView count, hint, caption, placeholder;
     private final ImageView qr;
+    private final LoadingView qrLoading;
     final FrameLayout qrTarget;
     private final Tile[] tiles = new Tile[MicRoster.CAPACITY];
     private Bitmap displayed;
@@ -54,6 +55,10 @@ final class MicPanel extends FrameLayout {
         placeholder = label(qrTarget, "", 22, SUB, true, 7, 7, edge, edge);
         placeholder.setGravity(Gravity.CENTER);
         placeholder.setBackground(surface(IDLE, 14, false));
+        qrLoading = new LoadingView(context, scale);
+        int spinner = LoadingView.SIZE;
+        int offset = 7 + (edge - spinner) / 2;
+        place(qrTarget, qrLoading, offset, offset, spinner, spinner);
         caption = label(qrTarget, "", large ? 24 : 19, BLUE, false, 0, edge + 7, edge + 14, height - pad - edge - 9);
         caption.setGravity(Gravity.CENTER);
         action(qrTarget, open);
@@ -129,10 +134,12 @@ final class MicPanel extends FrameLayout {
         boolean ready = code != null;
         qr.setVisibility(ready ? VISIBLE : INVISIBLE);
         placeholder.setVisibility(ready ? INVISIBLE : VISIBLE);
-        placeholder.setText(state.startsWith("正在准备") ? "正在准备…" : "点击开启");
+        boolean preparing = !ready && state.startsWith("正在准备");
+        qrLoading.setLoading(preparing);
+        placeholder.setText(preparing ? "" : "点击开启");
         caption.setText(ready ? (large ? "用手机相机扫码" : "放大二维码 · 连接帮助") : "手机麦克风");
         qrTarget.setContentDescription(caption.getText());
-        hint.setText(!ready ? (state.isEmpty() ? "点击左侧开启手机扫码连接" : state)
+        hint.setText(preparing ? "" : !ready ? (state.isEmpty() ? "点击左侧开启手机扫码连接" : state)
                 : occupied == tiles.length ? "麦位已满，可选中麦位移除手机"
                 : occupied > 0 ? "同一 Wi-Fi 下扫码加入，选中麦位可移除"
                 : large ? "手机连接同一 Wi-Fi，扫码后点「开麦」并允许使用麦克风"
