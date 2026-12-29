@@ -15,7 +15,15 @@ import java.util.List;
  * album_audio_id / mvhash / duration 只是 MV 查询线索与版本信息，不代表歌曲可播放。
  */
 final class KugouSource {
-    static List<CatalogStore.Song> fetch(String keyword, int page, int pageSize) throws Exception {
+    static final class Page {
+        final List<CatalogStore.Song> songs;
+        final int rawCount;
+        Page(List<CatalogStore.Song> songs, int rawCount) {
+            this.songs = songs;
+            this.rawCount = rawCount;
+        }
+    }
+    static Page fetch(String keyword, int page, int pageSize) throws Exception {
         String address;
         if(keyword.trim().isEmpty()) {
             address="http://mobilecdnbj.kugou.com/api/v3/rank/song?pagesize="+pageSize+"&rankid=6666&page="+page;
@@ -64,7 +72,7 @@ final class KugouSource {
                 songs.add(new CatalogStore.Song("kugou",id,title,artist,"",hasVideoReference,
                         albumAudioId,hasVideoReference?mvReference:"",durationMs));
             }
-            return songs;
+            return new Page(songs, info.length());
         } finally { connection.disconnect(); }
     }
     private static String first(JSONObject row,String... keys) {

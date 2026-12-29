@@ -20,8 +20,7 @@ class SongRowView extends FrameLayout {
                 R.drawable.song_action_play, R.drawable.song_action_play_focused,
                 R.drawable.song_action_add, R.drawable.song_action_add_focused,
                 R.drawable.song_action_remove, R.drawable.song_action_remove_focused,
-                R.drawable.song_action_favorite, R.drawable.song_action_favorite_filled,
-                R.drawable.song_action_favorite_filled
+                R.drawable.song_action_favorite, R.drawable.song_action_favorite_filled
         };
         final Bitmap bitmap;
         final Rect[] cells = new Rect[RES.length];
@@ -34,7 +33,9 @@ class SongRowView extends FrameLayout {
                 int x = i * pitch + 1;
                 cells[i] = new Rect(x, 1, x + size, 1 + size);
                 Drawable icon = context.getDrawable(RES[i]).mutate();
-                icon.setTint(i % 2 == 1 ? 0xff57c8ff : 0xff89969e);
+                boolean heart = RES[i] == R.drawable.song_action_favorite
+                        || RES[i] == R.drawable.song_action_favorite_filled;
+                icon.setTint(heart ? 0xffff4054 : 0xffa5bbcc);
                 icon.setBounds(cells[i]);
                 icon.draw(canvas);
             }
@@ -133,7 +134,8 @@ class SongRowView extends FrameLayout {
             View v = actions[i];
             if (v.getVisibility() != VISIBLE) continue;
             boolean focused = v.isFocused();
-            int cell = focused ? i * 2 + 1 : v == favorite && starred ? 10 : i * 2;
+            boolean alternate = v == favorite ? starred : focused;
+            int cell = i * 2 + (alternate ? 1 : 0);
             int side = focused ? Math.round(iconSize * 1.12f) : iconSize;
             int left = v.getLeft() + (v.getWidth() - side) / 2;
             int y = (getHeight() - side) / 2;

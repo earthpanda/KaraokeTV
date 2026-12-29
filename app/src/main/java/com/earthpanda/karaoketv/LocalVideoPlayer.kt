@@ -80,6 +80,8 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
     }
     private val currentPhase: PlaybackPhase? get() = currentSnapshot?.phase
     fun hasSource(): Boolean = selected
+    fun canContinue() = selected && !isFailed() && currentPhase != PlaybackPhase.ENDED
+    fun isPaused() = currentPhase == PlaybackPhase.PAUSED
     fun isPlaying(): Boolean = currentPhase == PlaybackPhase.PLAYING
     fun isFailed(): Boolean = loadFailed || currentPhase == PlaybackPhase.FAILED
     fun isPreparing(): Boolean = selected && !loadFailed && activeGeneration == null
@@ -306,7 +308,7 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
         if (result is CommandResult.Rejected) events.onNotice("音轨切换失败") else events.onNotice("正在切换音轨，请确认原唱或伴奏")
     }
 
-    /** 切歌或离开当前歌曲前释放旧会话：停止播放、断开 Surface，并作废旧会话尚未完成的打开请求。 */
+    /** 切歌时停止旧会话并作废未完成的请求，画面绑定由 Surface 生命周期管理。 */
     fun clearSource() {
         reconnect?.cancel()
         reconnect = null
@@ -321,7 +323,6 @@ class LocalVideoPlayer(private val context: Context, private val events: Events)
         lastSelectedTrack = -1
         player?.let { active ->
             try { active.stop() } catch (ignored: Exception) { }
-            try { active.setSurface(null) } catch (ignored: Exception) { }
         }
     }
 
