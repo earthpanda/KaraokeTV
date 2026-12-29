@@ -23,10 +23,10 @@ final class KugouSource {
             this.rawCount = rawCount;
         }
     }
-    static Page fetch(String keyword, int page, int pageSize) throws Exception {
+    static Page fetch(String keyword, int page, int pageSize, int rankId) throws Exception {
         String address;
-        if(keyword.trim().isEmpty()) {
-            address="http://mobilecdnbj.kugou.com/api/v3/rank/song?pagesize="+pageSize+"&rankid=6666&page="+page;
+        if(rankId > 0) {
+            address="http://mobilecdnbj.kugou.com/api/v3/rank/song?pagesize="+pageSize+"&rankid="+rankId+"&page="+page;
         } else {
             address="http://mobilecdn.kugou.com/api/v3/search/song?keyword="+URLEncoder.encode(keyword,"UTF-8")+"&page="+page+"&pagesize="+pageSize;
         }

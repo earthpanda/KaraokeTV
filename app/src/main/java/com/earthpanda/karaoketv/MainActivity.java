@@ -42,6 +42,7 @@ import com.ai.playback.PlaybackPhase;
 import androidx.annotation.NonNull;
 import androidx.leanback.widget.VerticalGridView;
 import androidx.recyclerview.widget.RecyclerView;
+import androidx.leanback.widget.HorizontalGridView;
 import android.util.LruCache;
 
 import java.io.FileNotFoundException;
@@ -101,7 +102,10 @@ public final class MainActivity extends Activity {
     private CatalogStore.Song pendingVideoSong, playingSong;
     private CatalogStore.Song pendingLyricsSong;
     private SongMedia playingMedia;
-    private boolean showArtists = false;
+    private int recommendIndex;
+    private HorizontalGridView recommendTabs;
+    private FrameLayout recommendPanel;
+    private boolean enterChartWhenReady;
     private int selectedArtist = -1;
     private String artistOrigin = "recommend";
     private boolean searchArtistsMode = false;
@@ -507,7 +511,7 @@ public final class MainActivity extends Activity {
                         cancel();
                         if (grid != artistGrid) return false;
                         artistPreferredColumn = -1;
-                        root.findViewWithTag("recommend-artists").requestFocus();
+                        recommendTabs.requestFocus();
                         return true;
                     }
                     if (start >= count) return grid == artistGrid || actual != position;
@@ -656,7 +660,7 @@ public final class MainActivity extends Activity {
             if (key == KeyEvent.KEYCODE_DPAD_UP && position == 0) {
                 View target = null;
                 if (drawer) target = root.findViewWithTag("q-close");
-                else if (grid == browseGrid && page.equals("recommend")) target = root.findViewWithTag(showArtists ? "recommend-artists" : "recommend-songs");
+                else if (grid == browseGrid && page.equals("recommend")) target = recommendTabs;
                 else if (grid == browseGrid && page.equals("search")) target = root.findViewWithTag("search-songs");
                 if (target != null) target.requestFocus();
                 return true;
@@ -1074,9 +1078,10 @@ public final class MainActivity extends Activity {
     private void render(String wanted) {
         if (!page.equals("home")) resetExitPrompt();
         if (pendingSidebarTab != null) { uiHandler.removeCallbacks(pendingSidebarTab); pendingSidebarTab = null; }
-        if (pendingRecommendTab != null) { uiHandler.removeCallbacks(pendingRecommendTab); pendingRecommendTab = null; }
+        cancelRecommendSwitch();
         if (pendingSearchTab != null) { uiHandler.removeCallbacks(pendingSearchTab); pendingSearchTab = null; }
         homeMics = null;
+        recommendTabs=null; recommendPanel=null;
         resultsLoading = playbackLoading = null;
         preparePlaybackSurface(true); desiredFocus = null; searchInput=null;searchResults=null;
         browseGrid=null; browseAdapter=null; artistGrid=null; searchArtistGrid=null; favoriteGrid=null; favoriteAdapter=null; browseStatusView=null; browseRetry=null; homeQueue=null; homeQueueGrid=null; homeStatus=null;
@@ -1107,7 +1112,7 @@ public final class MainActivity extends Activity {
         }
         page = target; drawer = false;
         String focus="nav-" + target;
-        if (target.equals("recommend") && !showArtists) startBrowse("", focus);
+        if (target.equals("recommend") && recommendIndex != 1) startBrowse("", focus);
         else if (target.equals("search")) {
             if (query.trim().isEmpty()) {
                 resetBrowseResults(); browseIsSearchData=false; browseMessage="输入歌名或歌手开始搜索";
@@ -1180,7 +1185,7 @@ public final class MainActivity extends Activity {
         View target = null;
         switch (page) {
             case "search": target = searchInput; break;
-            case "recommend": target = root.findViewWithTag(showArtists ? "recommend-artists" : "recommend-songs"); break;
+            case "recommend": target = recommendTabs; break;
             case "artist": if (focusSongGrid(browseGrid)) return; target = browseRetry; break;
             case "my": if (focusSongGrid(favoriteGrid)) return; break;
             case "settings": target = root.findViewWithTag("setting-0"); break;
@@ -1222,7 +1227,7 @@ public final class MainActivity extends Activity {
         playbackLoading = loadingCard(root, 760, 403, playbackStatus == null);
         if(playingSong==null && !localPlayer.hasSource()) {
             button(root,"搜索歌曲","home-search",310,702,440,82,0xff365365,23,()->navigate("search"),wanted).setGravity(Gravity.CENTER);
-            button(root,"浏览推荐","home-recommend",770,702,440,82,0xff222d38,23,()->{showArtists=false;navigate("recommend");},wanted).setGravity(Gravity.CENTER);
+            button(root,"浏览推荐","home-recommend",770,702,440,82,0xff222d38,23,()->{recommendIndex=0;navigate("recommend");},wanted).setGravity(Gravity.CENTER);
         } else {
             label(root,playingSong==null?"本地视频":playingSong.title+"  ·  "+playingSong.singer,23,WHITE,true,315,704,600,39)
                     .setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -1455,7 +1460,9 @@ public final class MainActivity extends Activity {
         browseHasMore = true;
         waitingForSearch = false;
         browseMessage = page.equals("search") && browseQuery.isEmpty() ? "输入歌名或歌手开始搜索" : "";
-        if (page.equals("search") && searchResults != null) drawSearchResults(wanted); else render(wanted);
+        if (page.equals("search") && searchResults != null) drawSearchResults(wanted);
+        else if (page.equals("recommend") && recommendPanel != null) showRecommendContent(wanted);
+        else render(wanted);
         if (!(page.equals("search") && browseQuery.isEmpty())) loadBrowsePage();
     }
     private boolean singerMatches(String value, String expected) {
@@ -1472,15 +1479,16 @@ public final class MainActivity extends Activity {
         final int generation = queryGeneration, requestedPage = browseNextPage;
         final String requestedQuery = browseQuery, requestedScreen = page;
         browseContinue = false;
+        final int rankId = requestedScreen.equals("recommend") ? ChartTab.ALL[recommendIndex].id : 0;
         browseLoading = true; browseMessage = ""; updateBrowseStatus();
         io.execute(() -> {
             if (generation != queryGeneration) return;
             List<CatalogStore.Song> result = new ArrayList<>();
             KugouSource.Page response = null;
             try {
-                response = KugouSource.fetch(requestedQuery, requestedPage, PAGE_SIZE);
+                response = KugouSource.fetch(requestedQuery, requestedPage, PAGE_SIZE, rankId);
             } catch (Exception error) {
-                if (requestedPage == 1) {
+                if (requestedPage == 1 && rankId == 0) {
                     try { result = catalog.search(requestedQuery, 0, PAGE_SIZE); }
                     catch (Exception cacheError) { android.util.Log.w("Catalog", "Cannot read cached songs"); }
                 }
@@ -1540,6 +1548,14 @@ public final class MainActivity extends Activity {
                 }
                 if (shortPage && extraPages > 0) loadBrowsePage(extraPages - 1);
             });
+                else if (rankId != 0 && enterChartWhenReady) {
+                    enterChartWhenReady = false;
+                    HorizontalGridView tabs = recommendTabs;
+                    tabs.post(() -> {
+                        if (tabs == recommendTabs && tabs.hasFocus() && generation == queryGeneration
+                                && tabs.getSelectedPosition() == recommendIndex) focusRecommendList();
+                    });
+                }
         });
     }
     private void updateBrowseStatus() {
@@ -1596,25 +1612,26 @@ public final class MainActivity extends Activity {
 
     private void recommend(String wanted) {
         heading("推荐", "发现喜欢的歌曲和歌手");
-        TextView songsTab=button(root,"热门歌曲","recommend-songs",310,240,180,60,showArtists?0xff101019:0xff262f36,21,
-                ()->selectRecommendTab(false),wanted);
-        TextView artistsTab=button(root,"热门歌手","recommend-artists",505,240,180,60,showArtists?0xff262f36:0xff101019,21,
-                ()->selectRecommendTab(true),wanted);
-        configureRecommendTab(songsTab, false);
-        configureRecommendTab(artistsTab, true);
-        View.OnKeyListener enterList=(v,key,event)->{
-            if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
-            if (key == KeyEvent.KEYCODE_DPAD_UP) return true;
-            if (key != KeyEvent.KEYCODE_DPAD_DOWN) return moveTab(v, key, songsTab, artistsTab, "nav-recommend");
-            boolean artists = v == artistsTab;
-            if (artists != showArtists) {
-                selectRecommendTab(artists);
-                root.post(() -> { if (page.equals("recommend") && showArtists == artists) focusRecommendList(); });
-            } else focusRecommendList();
-            return true;
-        };
-        songsTab.setOnKeyListener(enterList); artistsTab.setOnKeyListener(enterList);
-        if (showArtists) {
+        recommendTabs = new HorizontalGridView(this);
+        recommendTabs.setNumRows(1);
+        recommendTabs.setRowHeight(pt(60));
+        recommendTabs.setHorizontalSpacing(pt(15));
+        recommendTabs.setHasFixedSize(true);
+        recommendTabs.setItemAnimator(null);
+        recommendTabs.setDefaultFocusHighlightEnabled(false);
+        recommendTabs.setAdapter(new RecommendAdapter());
+        recommendTabs.setSelectedPosition(recommendIndex);
+        add(root,recommendTabs,310,240,1530,60);
+        recommendPanel = new FrameLayout(this);
+        add(root,recommendPanel,310,320,1550,805);
+        showRecommendContent(wanted);
+    }
+
+    private void showRecommendContent(String wanted) {
+        recommendPanel.removeAllViews();
+        artistGrid=null; browseGrid=null; browseAdapter=null;
+        resultsLoading=null; browseRetry=null; browseStatusView=null;
+        if (recommendIndex == 1) {
             VerticalGridView grid = new VerticalGridView(this); artistGrid=grid; grid.setNumColumns(6); grid.setHasFixedSize(true);
             artistPreferredColumn = -1;
             grid.setDefaultFocusHighlightEnabled(false);
@@ -1623,44 +1640,112 @@ public final class MainActivity extends Activity {
             grid.setHorizontalSpacing(pt(15)); grid.setVerticalSpacing(pt(15)); grid.setItemViewCacheSize(12);
             grid.setClipChildren(false); grid.setClipToPadding(false); grid.setAdapter(new ArtistAdapter());
             new ListCursor(grid);
-            add(root,grid,310,335,1550,790);
+            add(recommendPanel,grid,0,15,1550,790);
             if ("artist-return".equals(wanted) && selectedArtist >= 0) grid.post(() -> {
                 if (artistGrid == grid && page.equals("recommend")) { grid.setSelectedPosition(selectedArtist); grid.requestFocus(); }
             });
         } else {
-            FrameLayout panel=new FrameLayout(this);add(root,panel,310,320,1550,805);browsePanel(panel,1550,805,wanted);
+            browsePanel(recommendPanel,1550,805,wanted);
         }
     }
     private void focusRecommendList() {
-        if (showArtists) {
-            if (artistGrid != null && artistGrid.getAdapter() != null && artistGrid.getAdapter().getItemCount() > 0) artistGrid.requestFocus();
-        } else if (!focusSongGrid(browseGrid) && browseRetry != null && browseRetry.getVisibility() == View.VISIBLE) browseRetry.requestFocus();
+
+        if (recommendIndex == 1) {
+            if (artistGrid != null) artistGrid.requestFocus();
+        } else if (!focusSongGrid(browseGrid)) {
+            if (browseRetry != null && browseRetry.getVisibility() == View.VISIBLE) browseRetry.requestFocus();
+            else enterChartWhenReady = browseLoading;
+        }
     }
-    private void selectRecommendTab(boolean artists) {
-        if (pendingRecommendTab != null) { uiHandler.removeCallbacks(pendingRecommendTab); pendingRecommendTab = null; }
-        if (!page.equals("recommend") || showArtists == artists) return;
-        showArtists = artists;
-        if (artists) { queryGeneration++; render("recommend-artists"); }
-        else startBrowse("", "recommend-songs");
+
+    private void cancelRecommendSwitch() {
+        if (pendingRecommendTab != null) uiHandler.removeCallbacks(pendingRecommendTab);
+        pendingRecommendTab = null;
+        enterChartWhenReady = false;
     }
-    private void configureRecommendTab(TextView tab, boolean artists) {
-        boolean selected = showArtists == artists;
-        tab.setPadding(0, 0, 0, 0);
-        tab.setGravity(Gravity.CENTER);
-        tab.setActivated(selected);
-        tab.setTextColor(new ColorStateList(new int[][]{{android.R.attr.state_focused}, {android.R.attr.state_activated}, {}},
-                new int[]{FOCUS_ACCENT, FOCUS_ACCENT, 0xff969696}));
-        tab.setOnFocusChangeListener((v, focused) -> {
-            tab.setBackground(outlined(focused ? FOCUS_SURFACE : selected ? 0xff262f36 : 0xff101019, 10, focused));
-            if (pendingRecommendTab != null) { uiHandler.removeCallbacks(pendingRecommendTab); pendingRecommendTab = null; }
-            if (focused && showArtists != artists) {
-                pendingRecommendTab = () -> {
-                    pendingRecommendTab = null;
-                    if (tab.isAttachedToWindow() && tab.hasFocus() && page.equals("recommend")) selectRecommendTab(artists);
-                };
-                uiHandler.postDelayed(pendingRecommendTab, 200);
+
+    private void selectRecommendTab(int index) {
+        cancelRecommendSwitch();
+        if (index < 0 || recommendTabs == null || recommendIndex == index) return;
+        int previous = recommendIndex;
+        recommendIndex = index;
+        for (int pos : new int[]{previous, index}) {
+            RecyclerView.ViewHolder item = recommendTabs.findViewHolderForAdapterPosition(pos);
+            if (item != null) item.itemView.setActivated(pos == index);
+        }
+        if (index == 1) {
+            queryGeneration++;
+            showRecommendContent(null);
+        } else startBrowse("", null);
+    }
+
+    private final class RecommendAdapter extends RecyclerView.Adapter<RecommendAdapter.Tab> {
+        final class Tab extends RecyclerView.ViewHolder {
+            final TextView title;
+            Tab(TextView view) {
+                super(view);
+                title = view;
+                title.setGravity(Gravity.CENTER);
+                title.setPadding(pt(24),0,pt(24),0);
+                title.setMinWidth(pt(176));
+                title.setLayoutParams(new RecyclerView.LayoutParams(RecyclerView.LayoutParams.WRAP_CONTENT,pt(60)));
+                title.setFocusable(true);
+                title.setFocusableInTouchMode(true);
+                title.setDefaultFocusHighlightEnabled(false);
+                android.graphics.drawable.StateListDrawable bg = new android.graphics.drawable.StateListDrawable();
+                bg.addState(new int[]{android.R.attr.state_focused}, outlined(FOCUS_SURFACE,10,true));
+                bg.addState(new int[]{android.R.attr.state_activated}, shape(0xff262f36,10));
+                bg.addState(new int[]{}, shape(0xff101019,10));
+                title.setBackground(bg);
+                title.setTextColor(new ColorStateList(new int[][]{{android.R.attr.state_focused}, {android.R.attr.state_activated}, {}},
+                        new int[]{FOCUS_ACCENT, FOCUS_ACCENT, 0xff969696}));
+                title.setOnTouchListener((v,event) -> {
+                    if (event.getActionMasked() == MotionEvent.ACTION_DOWN) v.requestFocusFromTouch();
+                    return false;
+                });
+                title.setOnClickListener(v -> selectRecommendTab(getBindingAdapterPosition()));
+                title.setOnFocusChangeListener((v,focused) -> {
+                    cancelRecommendSwitch();
+                    int pos = getBindingAdapterPosition();
+                    if (!focused || pos < 0 || pos == recommendIndex) return;
+                    pendingRecommendTab = () -> {
+                        pendingRecommendTab = null;
+                        if (title.isAttachedToWindow() && title.hasFocus() && getBindingAdapterPosition() == pos)
+                            selectRecommendTab(pos);
+                    };
+                    uiHandler.postDelayed(pendingRecommendTab,200);
+                });
+                title.setOnKeyListener((v,key,event) -> {
+                    if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+                    int pos = getBindingAdapterPosition();
+                    if (pos < 0) return false;
+                    if (key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                        int next = pos + (key == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1);
+                        if (next < 0) root.findViewWithTag("nav-recommend").requestFocus();
+                        else if (next < getItemCount()) {
+                            RecyclerView.ViewHolder item = recommendTabs.findViewHolderForAdapterPosition(next);
+                            if (item != null) item.itemView.requestFocus();
+                            else recommendTabs.setSelectedPosition(next);
+                        }
+                        return true;
+                    }
+                    if (key == KeyEvent.KEYCODE_DPAD_DOWN) {
+                        selectRecommendTab(pos);
+                        focusRecommendList();
+                        return true;
+                    }
+                    return key == KeyEvent.KEYCODE_DPAD_UP;
+                });
             }
-        });
+        }
+        @NonNull @Override public Tab onCreateViewHolder(@NonNull android.view.ViewGroup parent,int type) {
+            return new Tab(text("",21,WHITE,false));
+        }
+        @Override public int getItemCount() { return ChartTab.ALL.length; }
+        @Override public void onBindViewHolder(@NonNull Tab holder,int position) {
+            holder.title.setText(ChartTab.ALL[position].name);
+            holder.title.setActivated(position == recommendIndex);
+        }
     }
     private void showReturnHint() {
         toast(page.equals("artist") ? "请先按返回键回到歌手列表" : "请先按返回键回到上一级");
@@ -2981,7 +3066,7 @@ public final class MainActivity extends Activity {
                             }
                         });
                     }
-                } else { showArtists=true; page="recommend"; render("artist-return"); }
+                } else { recommendIndex=1; page="recommend"; render("artist-return"); }
             }
             else if(page.equals("detail")){mediaGeneration++;resolvingSongKey=null;page=previous;render("nav-"+page);}
             else if(!page.equals("home")){if(page.equals("search")) hideKeyboard();queryGeneration++;page="home";render("nav-home");}
@@ -3009,7 +3094,7 @@ public final class MainActivity extends Activity {
             sidebarRightDownTime = sidebarMoveDownTime = sidebarActivateDownTime = -1L;
             sidebarActivateTarget = null;
             cancelSidebarTab();
-            if (pendingRecommendTab != null) uiHandler.removeCallbacks(pendingRecommendTab);
+            cancelRecommendSwitch();
             if (pendingSearchTab != null) uiHandler.removeCallbacks(pendingSearchTab);
             pendingRecommendTab = pendingSearchTab = null;
         }
@@ -3023,7 +3108,7 @@ public final class MainActivity extends Activity {
     @Override protected void onStop() {
         activityStarted=false;
         cancelSidebarTab();
-        if (pendingRecommendTab != null) { uiHandler.removeCallbacks(pendingRecommendTab); pendingRecommendTab = null; }
+        cancelRecommendSwitch();
         if (pendingSearchInput != null) { uiHandler.removeCallbacks(pendingSearchInput); pendingSearchInput = null; }
         if (pendingSearchTab != null) { uiHandler.removeCallbacks(pendingSearchTab); pendingSearchTab = null; }
         stopMic();
