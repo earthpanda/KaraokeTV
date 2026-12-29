@@ -1556,7 +1556,6 @@ public final class MainActivity extends Activity {
                     });
                 }
                 if (shortPage && extraPages > 0) loadBrowsePage(extraPages - 1);
-            });
                 else if (rankId != 0 && enterChartWhenReady) {
                     enterChartWhenReady = false;
                     HorizontalGridView tabs = recommendTabs;
@@ -1565,6 +1564,7 @@ public final class MainActivity extends Activity {
                                 && tabs.getSelectedPosition() == recommendIndex) focusRecommendList();
                     });
                 }
+            });
         });
     }
     private void updateBrowseStatus() {
@@ -2248,6 +2248,8 @@ public final class MainActivity extends Activity {
         final SongMedia media = mediaFor(song);
         loadLyrics(song);
         localPlayer.clearSource();           // 先释放旧播放会话与画面
+        playingMedia = media;
+
         if ("local".equals(song.source)) {
             selectPlayback(song,null);
             io.execute(() -> {
@@ -2270,8 +2272,6 @@ public final class MainActivity extends Activity {
             });
             return;
         }
-        playingMedia = media;
-
         if (media.videoKind == SongMedia.VideoKind.LOCAL_DOCUMENT) {
             if (!automatic && !retryTemporary && media.videoStatus == SongMedia.Status.UNAVAILABLE) {
                 selectPlayback(song, "视频不可用：" + (media.videoFailDetail.isEmpty() ? "文件无法访问，请重新选择" : media.videoFailDetail));
@@ -2573,13 +2573,13 @@ public final class MainActivity extends Activity {
         String[] ids={"pause","restart","skip","vocal","player-mic","open-lyrics","open-video","queue"};
         int[] icons={R.drawable.player_play,R.drawable.player_restart,R.drawable.player_next,R.drawable.player_track,
                 R.drawable.player_mic,R.drawable.player_lyrics,R.drawable.player_folder,R.drawable.player_queue};
-        boolean localVideo=playingSong!=null && playingSong.source.equals("local");
-        int rightSlots=0;
         Runnable[] actions={this::togglePlayback,this::retryOrRestart,this::skipToNext,localPlayer::switchTrack,this::showMic,
                 ()->pickLyrics(playingSong),this::pickVideo,this::openQueue};
-            if (localVideo && (ids[i].equals("open-video") || ids[i].equals("open-lyrics"))) continue;
+        boolean localVideo=playingSong!=null && playingSong.source.equals("local");
+        int rightSlots=0;
         for(int i=0;i<ids.length;i++) {
             if (ids[i].equals("open-lyrics") && (playingSong==null || !canPickDocument("*/*"))) continue;
+            if (localVideo && (ids[i].equals("open-video") || ids[i].equals("open-lyrics"))) continue;
             if (ids[i].equals("open-video") && !canPickDocument("video/*")) continue;
             ImageView icon=new ImageView(this);
             int x=i<3?90+i*110:1744-(localVideo?2-rightSlots++:7-i)*104;
@@ -2663,9 +2663,9 @@ public final class MainActivity extends Activity {
         if (s.startsWith("正在播放")) return OK;
         return 0xffd9d3e3;
     }
-        localVideos.refresh();
     /** 只刷新播放状态，保留当前焦点和控制栏。 */
     private void updatePlayerStatusInPlace() {
+        localVideos.refresh();
         if (playbackLoading != null) playbackLoading.setLoading(playbackStatus == null);
         if (!page.equals("player") && !page.equals("home") && playbackStatusColor()==BAD)
             toast(playbackStatus);
@@ -2842,6 +2842,10 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request,result,data);
+        if (request==LocalVideos.TREE) {
+            if (result==RESULT_OK && data!=null) localVideos.treeResult(data.getData());
+            return;
+        }
         if (request==1003) {
             final CatalogStore.Song song=pendingLyricsSong;
             pendingLyricsSong=null;
@@ -2851,10 +2855,6 @@ public final class MainActivity extends Activity {
                 try {
                     int flags=data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION;
                     getContentResolver().takePersistableUriPermission(uri,flags);
-        if (request==LocalVideos.TREE) {
-            if (result==RESULT_OK && data!=null) localVideos.treeResult(data.getData());
-            return;
-        }
                 } catch (RuntimeException error) { persisted=false; }
                 SongMedia media=mediaFor(song);
                 media.lyricsRef=uri.toString(); media.lyricsKind=SongMedia.LyricsKind.SIDE_SYNC;
@@ -2996,15 +2996,6 @@ public final class MainActivity extends Activity {
         }
         scheduleControlsHide();
     }
-    private void toast(String message) { Toast.makeText(this,message,Toast.LENGTH_SHORT).show(); }
-    private String focusedSidebarTarget() {
-        View focus = root == null ? null : root.findFocus();
-        Object tag = focus == null ? null : focus.getTag();
-        if (!(tag instanceof String) || !((String) tag).startsWith("nav-")) return null;
-        return ((String) tag).substring(4);
-    }
-    private void cancelSidebarTab() {
-        if (pendingSidebarTab != null) { uiHandler.removeCallbacks(pendingSidebarTab); pendingSidebarTab = null; }
     @Override public void onRequestPermissionsResult(int request,String[] names,int[] grants) {
         super.onRequestPermissionsResult(request,names,grants);
         if (request==LocalVideos.REQUEST) localVideos.permissionResult();
@@ -3052,6 +3043,15 @@ public final class MainActivity extends Activity {
         }
         localVideos.refresh();
     }
+    private void toast(String message) { Toast.makeText(this,message,Toast.LENGTH_SHORT).show(); }
+    private String focusedSidebarTarget() {
+        View focus = root == null ? null : root.findFocus();
+        Object tag = focus == null ? null : focus.getTag();
+        if (!(tag instanceof String) || !((String) tag).startsWith("nav-")) return null;
+        return ((String) tag).substring(4);
+    }
+    private void cancelSidebarTab() {
+        if (pendingSidebarTab != null) { uiHandler.removeCallbacks(pendingSidebarTab); pendingSidebarTab = null; }
     }
     private void scheduleSidebarTab(String target) {
         cancelSidebarTab();
@@ -3140,6 +3140,7 @@ public final class MainActivity extends Activity {
                 page="home";
                 render("home-video");
             }
+            else if(page.equals("local") && localVideos.back()) return true;
             else if(page.equals("artist")){
                 queryGeneration++;
                 if (artistOrigin.equals("search")) {
@@ -3149,7 +3150,6 @@ public final class MainActivity extends Activity {
                         grid.post(() -> {
                             if (page.equals("search") && searchArtistsMode && searchArtistGrid==grid) {
                                 grid.setSelectedPosition(Math.min(searchArtistReturnPosition, searchArtistMatches.size()-1)); grid.requestFocus();
-            else if(page.equals("local") && localVideos.back()) return true;
                             }
                         });
                     }
@@ -3207,6 +3207,7 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         uiHandler.removeCallbacksAndMessages(null);
         mediaGeneration++;
+        localVideos.destroy();
         localPlayer.close();
         io.shutdown();
         queueIo.shutdown();
@@ -3217,4 +3218,3 @@ public final class MainActivity extends Activity {
         super.onDestroy();
     }
 }
-        localVideos.destroy();
