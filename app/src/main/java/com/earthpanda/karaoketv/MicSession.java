@@ -15,7 +15,8 @@ import com.google.zxing.common.BitMatrix;
 import com.google.zxing.qrcode.QRCodeWriter;
 
 import java.io.IOException;
-import java.net.BindException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -50,11 +51,11 @@ final class MicSession {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private volatile boolean closed;
-    private MicServer server;
+    private MicRelay relay;
+    private volatile boolean pairingOffline;
     private PeerConnectionFactory factory;
     private LinkAddress address;
     private Bitmap qr;
-    private volatile MicServer.ConnectionInfo connectionInfo;
     private final MicRoster roster = new MicRoster();
     private MicRoster.Seat[] lastSeats;
     private final Map<String, Call> calls = new LinkedHashMap<>();
@@ -69,33 +70,36 @@ final class MicSession {
         this.listener = listener;
     }
 
-    MicServer.ConnectionInfo connectionInfo() { return connectionInfo; }
+
+    boolean reconnecting() { return pairingOffline; }
 
     void start() {
         worker.execute(() -> {
             try {
                 preferences = context.getSharedPreferences("mic_tuning", Context.MODE_PRIVATE);
                 tuning = MicTuning.restore(preferences.getString("defaults", null));
-                address = MicServer.localAddress(context);
-                // Keep the browser origin stable so it can reuse an existing site permission.
-                server = new MicServer(context, address, 42443, this::request, () -> tuning);
-                try {
-                    server.open();
-                } catch (BindException busy) {
-                    server.stop();
-                    server = new MicServer(context, address, 0, this::request, () -> tuning);
-                    server.open();
-                }
+                address = MicNetwork.localAddress(context);
+                relay = new MicRelay(context.getString(R.string.mic_origin), this::request,
+                        online -> execute(() -> updateRelay(online)));
                 if (closed) return;
-                connectionInfo = server.connectionInfo();
-                qr = encode(server.pairingUrl());
-                publish("等待手机扫码");
+                relay.start();
                 worker.scheduleWithFixedDelay(this::check, 2, 2, TimeUnit.SECONDS);
             } catch (Exception | LinkageError e) {
-                Log.w("PhoneMic", "Local service failed", e);
+                Log.w("PhoneMic", "Pairing startup failed", e);
                 fail(address == null ? "请连接家庭 Wi-Fi 或有线网络" : "连接服务启动失败，请重试");
             }
         });
+    }
+
+    private void updateRelay(boolean online) {
+        if (closed || relay == null) return;
+        pairingOffline = !online;
+        if (!online) qr = null;
+        else if (qr == null) {
+            try { qr = encode(relay.pairingUrl()); }
+            catch (Exception e) { fail("二维码生成失败，请重试"); return; }
+        }
+        status();
     }
 
     private static Bitmap encode(String url) throws Exception {
@@ -107,6 +111,8 @@ final class MicSession {
     }
 
     private void publish(String state) {
+        if (pairingOffline) state = "配对服务暂时不可用，正在重连";
+        final String display = state;
         // All phones share one MV. Its level depends on whether anyone is singing,
         // never on the number of phones or which one last sent a heartbeat.
         int level = 100;
@@ -116,20 +122,20 @@ final class MicSession {
                 break;
             }
         }
-        MicRoster.Seat[] seats = qr == null ? new MicRoster.Seat[MicRoster.CAPACITY] : roster.snapshot();
+        MicRoster.Seat[] seats = relay == null ? new MicRoster.Seat[MicRoster.CAPACITY] : roster.snapshot();
         if (state.equals(lastState) && level == lastMvVolume && Arrays.equals(lastSeats, seats)) return;
         lastSeats = seats;
         lastState = state;
         lastMvVolume = level;
         final int gain = level;
         Bitmap image = qr;
-        ui.post(() -> { if (!closed) listener.changed(this, image, state, seats, gain); });
+        ui.post(() -> { if (!closed) listener.changed(this, image, display, seats, gain); });
     }
 
     private void check() {
         long now = SystemClock.elapsedRealtime();
         try {
-            if (!address.equals(MicServer.localAddress(context))) {
+            if (!address.equals(MicNetwork.localAddress(context))) {
                 fail("网络地址已变化，请重新配对");
                 return;
             }
@@ -156,11 +162,11 @@ final class MicSession {
     }
 
     private void release() {
-        connectionInfo = null;
+        pairingOffline = false;
+        if (relay != null) { relay.close(); relay = null; }
         for (Call call : calls.values()) call.dispose();
         calls.clear();
         if (factory != null) { factory.dispose(); factory = null; }
-        if (server != null) { server.stop(); server = null; }
         qr = null;
     }
 
@@ -176,18 +182,19 @@ final class MicSession {
         try { worker.execute(work); } catch (RejectedExecutionException ignored) { /* Already closed. */ }
     }
 
-    private String request(String path, String client, String ip, String body) throws Exception {
+    private String request(String path, String client, String body) throws Exception {
         return worker.submit(() -> {
-            if (closed || server == null) return null;
-            if (roster.blocked(client)) return MicServer.REMOVED;
-            if ("/ready".equals(path)) return calls.size() < MicRoster.CAPACITY ? "ok" : null;
+            if (closed || relay == null) return null;
+            if (roster.blocked(client)) return "removed";
+            if ("/ready".equals(path)) return calls.size() < MicRoster.CAPACITY
+                    ? tuning.encode() : null;
             if ("/join".equals(path) || "/rejoin".equals(path)) {
                 Call prior = calls.get(client);
-                if (prior != null && (!"/rejoin".equals(path) || !ip.equals(prior.ip))) return null;
+                if (prior != null && !"/rejoin".equals(path)) return null;
                 if (prior == null && calls.size() >= MicRoster.CAPACITY) return null;
-                String offer = MicSdp.filter(body, ip, true);
+                String offer = MicSdp.filter(body, "", true);
                 if (roster.join(client, "/rejoin".equals(path)) == null) return null;
-                Call call = new Call(client, ip);
+                Call call = new Call(client);
                 call.reconnecting = "/rejoin".equals(path);
                 calls.put(client,call);
                 if (prior != null) {
@@ -207,31 +214,34 @@ final class MicSession {
                     throw new IOException();
                 }
             }
-            Call call = calls.get(client);
-            if (call == null || !ip.equals(call.ip)) return null;
-            if ("/identify".equals(path)) {
-                roster.identify(client, body);
-                status();
-                return Integer.toString(roster.find(client).number);
-            } else if ("/leave".equals(path)) {
-                if (!body.isEmpty()) saveEdits(body.split(":", -1));
-                drop(call,"手机已断开，可重新连接");
-            } else if ("/pulse".equals(path) || "/mix".equals(path)) {
-                boolean mix = "/mix".equals(path);
-                String[] levels = body.split(":", -1);
-                boolean muted = "muted".equals(levels[0]);
-                int voice = muted ? 0 : percent(levels[0]);
-                if (mix) saveEdits(levels);
-                call.lastSeen = SystemClock.elapsedRealtime();
-                call.hasLevel = true;
-                call.muted = muted;
-                call.volume = voice;
-                call.applyVolume();
-                status();
-                return mix ? call.received + ":" + tuning.mv + ":" + roster.find(client).number : Long.toString(call.received);
-            } else return null;
-            return "ok";
+            throw new IllegalArgumentException("Unexpected pairing operation");
         }).get(10, TimeUnit.SECONDS);
+    }
+
+    private String control(Call call, String path, String body) {
+        if ("/identify".equals(path)) {
+            roster.identify(call.id, body);
+            status();
+            return Integer.toString(roster.find(call.id).number);
+        }
+        if ("/leave".equals(path)) {
+            if (!body.isEmpty()) saveEdits(body.split(":", -1));
+            drop(call,"手机已断开，可重新连接");
+            return "ok";
+        }
+        boolean mix = "/mix".equals(path);
+        if (!mix && !"/pulse".equals(path)) return null;
+        String[] levels = body.split(":", -1);
+        boolean muted = "muted".equals(levels[0]);
+        int voice = muted ? 0 : percent(levels[0]);
+        if (mix) saveEdits(levels);
+        call.lastSeen = SystemClock.elapsedRealtime();
+        call.hasLevel = true;
+        call.muted = muted;
+        call.volume = voice;
+        call.applyVolume();
+        status();
+        return mix ? call.received + ":" + tuning.mv + ":" + roster.find(call.id).number : Long.toString(call.received);
     }
 
     private void saveEdits(String[] levels) {
@@ -301,33 +311,41 @@ final class MicSession {
         if (calls.isEmpty()) publish(message);
         else status();
         if (notice != null) worker.schedule(() -> {
-            if (closed || qr == null) return;
+            if (closed || relay == null) return;
             roster.clearNotice(notice);
             status();
         }, 5, TimeUnit.SECONDS);
     }
 
-    private final class Call implements PeerConnection.Observer {
-        final String id, ip;
+    private final class Call implements PeerConnection.Observer, DataChannel.Observer {
+        final String id;
         final CompletableFuture<Void> gathered = new CompletableFuture<>();
         final StringBuffer candidates = new StringBuffer();
         long lastSeen = SystemClock.elapsedRealtime();
         long received, lastAudio, connectedAt;
         PeerConnection peer;
+        DataChannel channel;
         AudioTrack track;
         boolean connected, muted, hasLevel, reconnecting;
         int volume;
 
-        Call(String id, String ip) { this.id = id; this.ip = ip; }
+        Call(String id) { this.id = id; }
 
         String answer(String offer) throws Exception {
             PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(Collections.emptyList());
             config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
+            config.bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE;
             config.tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.DISABLED;
             config.audioJitterBufferFastAccelerate = true;
             peer = factory.createPeerConnection(config, this);
             if (peer == null) throw new IOException();
             peer.setAudioRecording(false);
+            DataChannel.Init options = new DataChannel.Init();
+            options.negotiated = true;
+            options.id = 0;
+            channel = peer.createDataChannel("mix", options);
+            if (channel == null) throw new IOException();
+            channel.registerObserver(this);
             SdpResult incoming = new SdpResult();
             peer.setRemoteDescription(incoming, new SessionDescription(SessionDescription.Type.OFFER, offer));
             incoming.await();
@@ -346,7 +364,27 @@ final class MicSession {
             String sdp = peer.getLocalDescription().description;
             if (!sdp.contains("a=candidate:")) sdp += candidates;
             if (!sdp.contains("a=candidate:")) throw new IOException("No local ICE candidate");
-            return MicSdp.filter(sdp, server.getHostname(), false);
+            return MicSdp.filter(sdp, address.getAddress().getHostAddress(), false);
+        }
+
+        @Override public void onBufferedAmountChange(long previous) {}
+        @Override public void onStateChange() {}
+        @Override public void onMessage(DataChannel.Buffer message) {
+            if (message.binary || message.data.remaining() > 384) return;
+            // Native memory is valid only until this callback returns.
+            String text = StandardCharsets.UTF_8.decode(message.data).toString();
+            execute(() -> {
+                if (closed || calls.get(id) != this || channel == null) return;
+                String[] parts = text.split("\n", 3);
+                if (parts.length != 3 || !parts[0].matches("[0-9]{1,10}")) return;
+                try {
+                    String result = control(this, "/" + parts[1], parts[2]);
+                    if (result != null && channel != null) {
+                        byte[] reply = (parts[0] + "\n" + result).getBytes(StandardCharsets.UTF_8);
+                        channel.send(new DataChannel.Buffer(ByteBuffer.wrap(reply), false));
+                    }
+                } catch (IllegalArgumentException ignored) { /* Invalid control message. */ }
+            });
         }
 
         void applyVolume() { if (track != null) track.setVolume(muted ? 0 : volume / 100.0); }
@@ -364,6 +402,11 @@ final class MicSession {
             return (lastAudio > 0 && now - lastAudio < 6500) || (connected && now - connectedAt < 6500);
         }
         void dispose() {
+            if (channel != null) {
+                channel.unregisterObserver();
+                channel.dispose();
+                channel = null;
+            }
             if (peer != null) peer.dispose();
             peer = null;
             track = null;

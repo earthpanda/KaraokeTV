@@ -149,7 +149,7 @@ public final class MainActivity extends Activity {
     private TextView homeStatus;
     private MicSession micSession;
     private android.app.Dialog micDialog, removeMicDialog;
-    private TextView micAction, micVerify;
+    private TextView micAction;
     private MicPanel homeMics, expandedMics;
     private MicRoster.Seat[] micSeats = new MicRoster.Seat[MicRoster.CAPACITY];
     private MicRoster.Seat removingSeat;
@@ -1247,7 +1247,7 @@ public final class MainActivity extends Activity {
             updateHomeActions();
         }
         homeMics = new MicPanel(this,scale,false,()->{
-            if (micCode != null) showMic();
+            if (micCode != null || !micConfigured() || micReconnecting()) showMic();
             else if (!micState.startsWith("正在准备")) startMic();
         },this::confirmRemovePhone);
         add(root,homeMics,310,831,900,300);
@@ -2033,7 +2033,7 @@ public final class MainActivity extends Activity {
     }
     private void settings(String wanted) {
         heading("设置", "声音、播放和曲库");
-        String[] rows={"手机麦克风        扫码连接", "播放设置        原唱 / 伴唱", "关于", "图片署名"};
+        String[] rows={micConfigured() ? "手机麦克风        扫码连接" : "手机麦克风        暂未开放", "播放设置        原唱 / 伴唱", "关于", "图片署名"};
         for (int i=0; i<rows.length; i++) {
             final int index = i;
             button(root, rows[i], "setting-"+i, 310, 245+i*105, 1550, 88,
@@ -2063,20 +2063,14 @@ public final class MainActivity extends Activity {
         FrameLayout card = new FrameLayout(this);
         card.setBackground(shape(0xff1a2026,24));
         expandedMics = new MicPanel(this,scale,true,()->{
-            if (micCode == null && !micState.startsWith("正在准备")) startMic();
+            if (micCode == null && micConfigured() && !micReconnecting() && !micState.startsWith("正在准备")) startMic();
             else if (micCode != null) dialog.dismiss();
         }, this::confirmRemovePhone);
         add(card,expandedMics,0,0,1220,640);
-        micVerify=button(card,"核对证书","mic-verify",33,656,195,64,0xff304457,22,()->{
-            if (micSession == null || expandedMics == null) return;
-            boolean showing = expandedMics.toggleDetails(micSession.connectionInfo());
-            micVerify.setText(showing ? "返回连接帮助" : "核对证书");
-        },null);
-        micVerify.setGravity(Gravity.CENTER);
         TextView done=button(card,"返回唱歌","mic-back",775,656,195,64,0xff405c68,22,dialog::dismiss,null);
         done.setGravity(Gravity.CENTER);
         micAction=button(card,"结束连接","mic-stop",990,656,195,64,0xff313743,22,()->{
-            if (micCode == null) startMic();
+            if (micCode == null && !micReconnecting()) startMic();
             else { pairingStopped = true; stopMic(); dialog.dismiss(); }
         },null);
         micAction.setGravity(Gravity.CENTER);
@@ -2085,7 +2079,6 @@ public final class MainActivity extends Activity {
         dialog.setOnDismissListener(ignored -> {
             micDialog=null;
             expandedMics=null;
-            micVerify=null;
             micAction=null;
             scheduleControlsHide();
         });
@@ -2094,6 +2087,9 @@ public final class MainActivity extends Activity {
         done.requestFocus();
         if (micSession == null) startMic(); else updateMic();
     }
+
+    private boolean micConfigured() { return !getString(R.string.mic_origin).isEmpty(); }
+    private boolean micReconnecting() { return micSession != null && micSession.reconnecting(); }
 
     private void confirmRemovePhone(MicRoster.Seat seat) {
         if (removeMicDialog != null || micSession == null || !seat.occupied()) return;
@@ -2123,6 +2119,11 @@ public final class MainActivity extends Activity {
     private void startMic() {
         stopMic();
         pairingStopped=false;
+        if (!micConfigured()) {
+            micState=MicPanel.UNCONFIGURED;
+            updateMic();
+            return;
+        }
         micState="正在准备二维码…";
         updateMic();
         micSession=new MicSession(this,(session,code,state,seats,mvVolume)->{
@@ -2148,12 +2149,8 @@ public final class MainActivity extends Activity {
         }
         if (expandedMics != null) {
             expandedMics.bind(micCode,micState,micSeats);
-            if (micCode == null) {
-                expandedMics.toggleDetails(null);
-                micVerify.setText("核对证书");
-            }
-            micVerify.setVisibility(micCode != null ? View.VISIBLE : View.GONE);
-            micAction.setText(micCode==null?"重试":"结束连接");
+            micAction.setVisibility(micConfigured() ? View.VISIBLE : View.GONE);
+            micAction.setText(micCode == null && !micReconnecting() ? "重试" : "结束连接");
             micAction.setEnabled(!micState.startsWith("正在准备"));
         }
     }

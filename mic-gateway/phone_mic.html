@@ -61,16 +61,16 @@ body[data-mode] #end{margin-top:12px;padding:12px}
 }
 </style>
 </head>
-<body data-defaults="">
+<body>
 <main>
 <header>唱点<span id="state" role="status">等待开麦</span></header>
 <h1 id="title">手机麦克风</h1>
-<p id="note" aria-live="polite">请先调低电视音量，再点「开麦」
-允许使用麦克风后，声音才会传到电视</p>
-<button id="mic">
+<p id="note" aria-live="polite">请先调低电视音量，再轻点下方按钮
+如有提示，请允许使用麦克风和本地网络</p>
+<button id="mic" disabled>
 <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true">
 <rect x="17" y="4" width="14" height="26" rx="7"/><path d="M11 22a13 13 0 0 0 26 0M24 35v8m-7 0h14"/><path id="slash" d="M5 5l38 38"/></svg>
-<span id="action">开麦</span>
+<span id="action">开启麦克风</span>
 </button>
 <section>
 <div class="line"><label for="volume">人声音量<small>本机</small></label><output id="amount" for="volume">100%</output></div>
@@ -93,23 +93,23 @@ body[data-mode] #end{margin-top:12px;padding:12px}
 <button id="end" hidden>断开连接</button>
 <footer>仅在局域网内传声 · 不保存录音<br>唱歌时请保持页面在前台</footer>
 </main>
+<!-- hosted-pairing -->
 <script>
 'use strict';
 const el=id=>document.getElementById(id);
-const key=location.hash.slice(1);
+const hosted=window.hostedMic;
 let session=null;
 let removed=false;
-const [voiceDefault,mvDefault,roomDefault,modeDefault]=document.body.dataset.defaults.split(':');
-let preferSing=modeDefault!=='0';
+let prepared=null;
+let preparing=false;
+let preferSing=true;
 let editedVoice=false;
 function setLevel(id,output,value){
   if(!/^\d{1,3}$/.test(value))return;
   el(id).value=value;
   el(output).textContent=el(id).value+'%';
 }
-setLevel('volume','amount',voiceDefault);
-setLevel('mv','mvAmount',mvDefault);
-setLevel('reverb','reverbAmount',roomDefault);
+
 
 // Only the phone's outgoing voice goes through this graph. Never monitor it on the phone.
 function vocalChain(ctx,input,output,amount){
@@ -189,7 +189,8 @@ async function setEffects(s,on){
   s.fxError=false;
   try{
     if(on && !s.fxTrack){
-      const ctx=s.ctx=new AudioContext({latencyHint:'interactive'});
+      const Audio=window.AudioContext || window.webkitAudioContext;
+      const ctx=s.ctx=s.ctx || new Audio({latencyHint:'interactive'});
       if(ctx.state!=='running'){
         await Promise.race([ctx.resume(),new Promise(r=>setTimeout(r,300))]);
         if(session!==s)return;
@@ -235,13 +236,13 @@ function reset(note,status='未连接',action='重新开麦'){
   const s=session;
   session=null;
   if(s){
+    if(s.joining)post(s,'leave',mixBody(s,s.edits)).catch(()=>{});
     clearPeer(s);
     clearTimeout(s.retry);
     clearTimeout(s.deadline);
     clearTimeout(s.slider);
     closeEffects(s);
     if(s.stream) s.stream.getTracks().forEach(t=>t.stop());
-    if(s.joining)post(s,'leave',mixBody(s,s.edits),true).catch(()=>{});
     if(s.lock) s.lock.release().catch(()=>{});
   }
   el('title').textContent='手机麦克风';
@@ -255,9 +256,11 @@ function rescan(note){
   el('mic').disabled=true;
 }
 function full(){
-  reset('已有 4 部手机占用麦位。\n有人退出后，再点下方按钮试试。','麦位已满','再试一次');
+  prepared=null;
+  reset('已有 4 部手机占用麦位。\n有人退出后，可以重新检查麦位。','麦位已满','检查麦位');
 }
 function pairingEnded(error){
+  prepared=null;
   if(error.message==='removed'){
     removed=true;
     try{history.replaceState(null,'',location.pathname);}catch(e){}
@@ -279,20 +282,18 @@ async function phoneName(){
   }catch(e){}
   return 'Android 手机';
 }
-async function post(s,path,body,keepalive=false){
-  const controller=new AbortController();
-  const timer=setTimeout(()=>controller.abort(),path.endsWith('join')?11000:3500);
-  try{
-    const res=await fetch('/'+path,{method:'POST',body,keepalive,signal:controller.signal,
-      headers:{'X-Mic-Key':key,'X-Mic-Client':s.id}});
-    const text=await res.text();
-    if(!res.ok) throw Object.assign(new Error(text),{status:res.status});
-    return text;
-  }finally{clearTimeout(timer);}
+async function post(s,path,body){
+  if(['ready','join','rejoin'].includes(path))return hosted.signal(s.id,path,body);
+  if(!s.sendLocal)throw new Error('Disconnected');
+  return s.sendLocal(path,body);
+}
+function connectionState(pc){
+  if(pc.connectionState)return pc.connectionState;
+  return pc.iceConnectionState==='completed'?'connected':pc.iceConnectionState;
 }
 function display(s){
   const silent=!s.track.enabled;
-  if(!s.peer || s.peer.connectionState!=='connected' || s.missed){
+  if(!s.peer || connectionState(s.peer)!=='connected' || s.missed){
     show('recovering','正在重连',silent?'保持静音，正在恢复连接':'请保持页面在前台，正在恢复连接',silent?'取消静音':'静音');
     return;
   }
@@ -300,6 +301,7 @@ function display(s){
   if(!s.received)note='正在等待电视接收声音';
   if(s.stale>=6000)note='电视暂未收到声音，请检查 Wi-Fi';
   if(s.fxError && s.received && s.stale<6000)note='音效暂不可用，已用原声，可轻点「K 歌」重试';
+  if(s.track.muted)note='手机暂停了麦克风，请结束通话或其他录音';
   if(el('volume').value==='0')note='人声音量为零，请向右拖动滑块';
   if(silent)note='轻点继续传声';
   show(silent?'muted':'live',silent?'已静音':'已连接',note,silent?'取消静音':'静音');
@@ -327,8 +329,10 @@ function clearPeer(s){
   s.busy=s.pending=false;
   const pc=s.peer;
   s.peer=null;
+  s.sendLocal=null;
   if(pc){
     pc.onconnectionstatechange=null;
+    pc.oniceconnectionstatechange=null;
     pc.close();
   }
 }
@@ -337,7 +341,7 @@ function reconnect(s){
   if(document.hidden || s.track.readyState!=='live')return reset('传声已停止，请重新开麦');
   clearPeer(s);
   if(!s.deadline)s.deadline=setTimeout(()=>{
-    if(session===s)reset('请确认手机和电视仍连着同一 Wi-Fi。\n如果电视换了二维码，请重新扫码。','暂时连不上电视');
+    if(session===s)reset('请确认手机和电视联网且可在同一 Wi-Fi 互访。\n请允许本地网络访问，避开访客网络。','暂时连不上电视');
   },22000);
   display(s);
   const delay=Math.min(4000,450*Math.pow(2,s.attempt++));
@@ -348,7 +352,7 @@ function reconnect(s){
 }
 async function pulse(s){
   const pc=s.peer;
-  if(session!==s || !pc || pc.connectionState!=='connected')return;
+  if(session!==s || !pc || connectionState(pc)!=='connected')return;
   if(s.busy){s.pending=true;return;}
   s.busy=true;
   clearTimeout(s.retryPulse);
@@ -391,15 +395,19 @@ async function connect(s,retry){
   if(document.hidden)return reset('切到后台已停止传声，轻点可再次连接');
   let pc;
   try{
-    pc=s.peer=new RTCPeerConnection({iceServers:[]});
+    pc=s.peer=new RTCPeerConnection({iceServers:[],bundlePolicy:'max-bundle'});
     s.sender=pc.addTransceiver(s.fxTrack || s.track,{direction:'sendonly',streams:[s.stream]}).sender;
+    const channel=hosted.controls(pc,()=>{if(session===s && s.peer===pc)reconnect(s);});
+    s.sendLocal=channel.request;
     if(!retry)await setEffects(s,preferSing);
     if(session!==s || s.peer!==pc)return;
     s.received=s.stale=s.missed=0;
     s.timeout=setTimeout(()=>{if(s.peer===pc)reconnect(s);},retry?7000:14000);
-    pc.onconnectionstatechange=async()=>{
+    const changed=async()=>{
       if(session!==s || s.peer!==pc)return;
-      if(pc.connectionState==='connected'){
+      const state=connectionState(pc);
+      if(state==='connected'){
+        if(channel.readyState!=='open')return;
         clearTimeout(s.timeout);
         clearTimeout(s.lost);
         s.lastPacket=performance.now();
@@ -417,58 +425,94 @@ async function connect(s,retry){
             if(session===s)s.lock=lock;else lock.release();
           }catch(e){}
         }
-      }else if(pc.connectionState==='disconnected'){
+      }else if(state==='disconnected'){
         display(s);
         clearTimeout(s.lost);
         s.lost=setTimeout(()=>{if(s.peer===pc)reconnect(s);},3500);
-      }else if(pc.connectionState==='failed' || pc.connectionState==='closed')reconnect(s);
+      }else if(state==='failed' || state==='closed')reconnect(s);
     };
+    if(pc.connectionState)pc.onconnectionstatechange=changed;
+    else pc.oniceconnectionstatechange=changed;
+    channel.onopen=changed;
     const offer=await pc.createOffer();
     await pc.setLocalDescription(offer);
     if(session!==s || s.peer!==pc)return;
     s.joining=true;
     const answer=await post(s,retry?'rejoin':'join',offer.sdp);
+    hosted.checkLocalAnswer(answer);
     if(session===s && s.peer===pc)await pc.setRemoteDescription({type:'answer',sdp:answer});
   }catch(e){
     if(session!==s || (pc && s.peer!==pc))return;
     if(e.status===403)return pairingEnded(e);
-    if(!retry && e.status===409)return full();
+    if(e.status===409)return full();
     reconnect(s);
   }
 }
-async function start(){
-  if(removed)return;
-  if(!/^[A-Za-z0-9_-]{32}$/.test(key))return rescan('没有收到完整的连接信息。\n请用手机相机扫描电视上的二维码。');
-  if(!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.RTCPeerConnection)
-    return rescan('这里无法使用麦克风。\n请用手机相机扫码，在系统浏览器里打开。');
-  const s=session={id:Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join(''),
-    attempt:0,edits:editedVoice?{volume:el('volume').value}:{}};
-  show('waiting','连接中','正在检查电视上的空闲麦位','连接中');
+// Check the QR and available seats without capturing audio. No network round trip
+// between the user's tap and getUserMedia, even on a slow pairing connection.
+async function prepare(){
+  if(removed || preparing || session)return;
+  prepared=null;
+  if(!hosted || !hosted.valid)return rescan('没有收到完整的连接信息。\n请用手机相机扫描电视上的二维码。');
+  if(!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia ||
+      !window.RTCPeerConnection || !RTCPeerConnection.prototype.addTransceiver || !window.crypto || !crypto.subtle){
+    const ios=/iPhone|iPad|iPod/.test(navigator.userAgent);
+    return rescan('当前浏览器无法使用麦克风。\n请用手机相机扫码，在'+(ios?' Safari ':'系统浏览器')+'中打开。');
+  }
+  preparing=true;
+  show('waiting','检查麦位','正在确认电视上的空闲麦位','请稍候');
   try{
-    await post(s,'ready','');
-    if(session!==s)return;
+    const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
+    const defaults=await post({id},'ready','open');
+    const [voice,mv,room,mode]=defaults.split(':');
+    if(!editedVoice)setLevel('volume','amount',voice);
+    setLevel('mv','mvAmount',mv);
+    setLevel('reverb','reverbAmount',room);
+    preferSing=mode!=='0';
+    prepared=id;
+    show('off','等待开麦','请先调低电视音量，再轻点下方按钮\n允许使用麦克风后，声音才会传到电视','开启麦克风');
+  }catch(e){
+    if(e.status===409)return full();
+    if(e.status===403)return pairingEnded(e);
+    reset('请确认手机和电视连接同一 Wi-Fi 且能联网。','暂时连不上电视','重新检查');
+  }finally{preparing=false;}
+}
+async function start(){
+  if(removed || preparing || session)return;
+  if(!prepared)return prepare();
+  const s=session={id:prepared,attempt:0,edits:editedVoice?{volume:el('volume').value}:{}};
+  try{
     show('waiting','等待授权','请在手机弹窗里允许使用麦克风。\n声音只传到电视，不保存录音。','等待授权');
-    const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:false,autoGainControl:false},video:false});
+    const permission=navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:false,autoGainControl:false},video:false});
+    // WebKit may require resuming Web Audio within the tap as well.
+    if(preferSing){
+      try{
+        const Audio=window.AudioContext || window.webkitAudioContext;
+        s.ctx=new Audio({latencyHint:'interactive'});
+        if(s.ctx.state!=='running')s.ctx.resume().catch(()=>{});
+      }catch(e){ /* Original voice remains available. */ }
+    }
+    const stream=await permission;
     if(session!==s){stream.getTracks().forEach(t=>t.stop());return;}
     s.stream=stream;
+    if(document.hidden)return reset('切到后台已停止传声，轻点可再次连接');
     s.track=stream.getAudioTracks()[0];
     s.phoneName=phoneName().catch(()=>'手机');
     editedVoice=false;
     s.track.onended=()=>{if(session===s)reset('麦克风已停止，请重新开麦');};
+    s.track.onmute=s.track.onunmute=()=>{if(session===s && s.heartbeat)display(s);};
     show('waiting','连接中','正在连接电视','连接中');
     await connect(s,false);
   }catch(e){
     if(session!==s)return;
-    if(e.status===409)return full();
-    if(e.status===403)return pairingEnded(e);
     if(e.name==='NotAllowedError' || e.name==='SecurityError'){
       if(/MicroMessenger/i.test(navigator.userAgent))
         return rescan('微信里没有开启麦克风。\n请用手机相机扫码，在系统浏览器里开麦。');
-      return reset('请在浏览器的网站设置中允许使用麦克风，\n再回来点「开麦」。','麦克风未开启','开麦');
+      return reset('请在浏览器的网站设置中允许使用麦克风，\n再回来点「开启麦克风」。','麦克风未开启','开启麦克风');
     }
     if(e.name==='NotFoundError')return reset('没有找到麦克风，请检查手机的音频设备。','找不到麦克风');
     if(e.name==='NotReadableError')return reset('请先结束通话或关闭正在录音的应用，再试一次。','麦克风暂不可用');
-    reset('请确认手机和电视连着同一 Wi-Fi。\n如果电视换了二维码，请重新扫码。','暂时连不上电视');
+    reset('请确认手机和电视连接同一 Wi-Fi 且能联网。\n稍后轻点下方按钮重试。','暂时连不上电视');
   }
 }
 el('mic').onclick=()=>{
@@ -511,11 +555,13 @@ el('mv').onlostpointercapture=el('mv').onpointercancel=el('mv').onpointerup=()=>
   if(session)session.dragging=false;
 };
 el('end').onclick=()=>reset('已断开，轻点可再次连接');
-window.addEventListener('pagehide',()=>reset('已停止传声，轻点可再次连接'));
+window.addEventListener('pagehide',()=>{if(session)reset('已停止传声，轻点可再次连接');});
+window.addEventListener('pageshow',e=>{if(e.persisted)prepare();});
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden && session && session.stream)reset('切到后台已停止传声，轻点可再次连接');
 });
 window.addEventListener('hashchange',()=>location.reload());
+prepare();
 </script>
 </body>
 </html>

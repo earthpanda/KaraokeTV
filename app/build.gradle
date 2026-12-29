@@ -1,5 +1,19 @@
 plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
 
+// The app only needs the public origin. TLS credentials stay on the server.
+def micOrigin = providers.gradleProperty('micOrigin').orElse(providers.environmentVariable('MIC_ORIGIN'))
+        .orElse(providers.gradleProperty('karaokeTvMicOrigin'))
+        .orElse('').get().trim().replaceFirst('/$', '').toLowerCase(Locale.ROOT)
+if (micOrigin) {
+    def uri = new URI(micOrigin)
+    if (uri.scheme != 'https' || !uri.host || uri.userInfo != null || uri.path ||
+            uri.query != null || uri.fragment != null || uri.port == 0 || uri.port > 65535 ||
+            micOrigin != "https://${uri.host}" + (uri.port < 0 ? '' : ":${uri.port}")) {
+        throw new GradleException('micOrigin must be an HTTPS origin without a path, credentials, query or fragment')
+    }
+    micOrigin = micOrigin.replaceFirst(':443$', '')
+}
+
 android {
     namespace 'com.earthpanda.karaoketv'
     compileSdk 35
@@ -9,6 +23,7 @@ android {
         targetSdk 33
         versionCode 1
         versionName '0.2-preview'
+        resValue 'string', 'mic_origin', micOrigin
         ndk { abiFilters 'armeabi-v7a', 'arm64-v8a' }
     }
     compileOptions {
@@ -23,8 +38,6 @@ dependencies {
     implementation 'com.ai.media:playback-android:0.1.3'
     implementation 'androidx.leanback:leanback:1.2.0'
     implementation 'com.google.zxing:core:3.5.4'
-    implementation 'org.nanohttpd:nanohttpd:2.3.1'
-    implementation 'org.bouncycastle:bcpkix-jdk18on:1.87'
     implementation 'io.github.webrtc-sdk:android-prefixed-stripped:150.7871.10'
     testImplementation 'junit:junit:4.13.2'
 }
