@@ -12,7 +12,11 @@ final class QueueStore {
     private final SharedPreferences preferences;
 
     QueueStore(Context context) {
-        preferences = context.getSharedPreferences("playback_queue", Context.MODE_PRIVATE);
+        this(context, "playback_queue");
+    }
+
+    QueueStore(Context context, String name) {
+        preferences = context.getSharedPreferences(name, Context.MODE_PRIVATE);
     }
 
     List<CatalogStore.Song> load() throws Exception {
