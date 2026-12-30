@@ -488,27 +488,35 @@ public final class MainActivity extends Activity {
 
     private final class PlayingIndicator extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private boolean current, playing;
+        private boolean current, playing, visible;
         PlayingIndicator() { super(MainActivity.this); setFocusable(false); }
         void update(boolean isCurrent, boolean isPlaying) {
+            if (isCurrent) setContentDescription(currentSongState());
+            else if (current) setContentDescription(null);
             if (current == isCurrent && playing == isPlaying) return;
             current = isCurrent; playing = isPlaying;
-            setContentDescription(current ? (playing ? "正在播放" : "当前歌曲，已暂停") : "");
+            paint.setColor(playing ? 0xffb6d8ed : 0xff768a94);
             invalidate();
+        }
+        @Override public void onVisibilityAggregated(boolean isVisible) {
+            super.onVisibilityAggregated(isVisible);
+            visible = isVisible;
+            if (visible && current && playing) invalidate();
         }
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             if (!current) return;
-            android.graphics.Rect visible = new android.graphics.Rect();
-            if (!getLocalVisibleRect(visible)) return;
-            paint.setColor(playing ? 0xffb6d8ed : 0xff768a94);
-            long tick = android.os.SystemClock.uptimeMillis() / 240;
+            // Derive each bar from frame time so a missed frame cannot slow the animation.
+            long time = getDrawingTime();
+            float x = (getWidth() - 23 * scale) * .5f;
+            float bottom = getHeight();
             for (int i = 0; i < 3; i++) {
-                int level = playing ? (int)((tick + i * 2) % 4) + 1 : 2;
-                float x = (getWidth() - pt(23)) / 2f + pt(i * 9), h = pt(5 + level * 5);
-                canvas.drawRoundRect(x, getHeight() - h, x + pt(5), getHeight(), pt(2), pt(2), paint);
+                double period = i == 0 ? 720 : i == 1 ? 510 : 630;
+                float h = playing ? 16 + 9 * (float) Math.sin(time * (2 * Math.PI / period) + i * 2.1) : 15;
+                canvas.drawRoundRect(x, bottom - h * scale, x + 5 * scale, bottom, 2 * scale, 2 * scale, paint);
+                x += 9 * scale;
             }
-            if (playing && isAttachedToWindow() && isShown()) postInvalidateDelayed(240);
+            if (playing && visible) postInvalidateOnAnimation();
         }
     }
 
@@ -641,7 +649,11 @@ public final class MainActivity extends Activity {
                 super(line);
                 row = line;
                 play = line.play; add = line.add; top = line.top; remove = line.remove; favorite = line.favorite;
-                play.setOnClickListener(v -> { if (song != null) playSong(song); });
+                play.setOnClickListener(v -> {
+                    if (song == null) return;
+                    if (isCurrent(song) && localPlayer.isPlaying()) togglePlayback();
+                    else playSong(song);
+                });
                 line.textBlock.setOnClickListener(v -> play.performClick());
                 add.setOnClickListener(v -> { if (song != null) { play.requestFocus(); addToQueue(song); } });
                 top.setOnClickListener(v -> {
@@ -661,6 +673,14 @@ public final class MainActivity extends Activity {
                 }
                 indicator = new PlayingIndicator();
                 add(line, indicator, line.queueX, 41, line.buttonSize, 26);
+            }
+            void updatePlayback(boolean selected, boolean binding) {
+                boolean playing = selected && localPlayer.isPlaying();
+                if (binding || indicator.playing != playing) {
+                    play.setContentDescription((playing ? "暂停 " : "播放 ") + song.title + "，" + song.singer);
+                    row.setPlaying(playing);
+                }
+                indicator.update(selected, playing);
             }
         }
         @NonNull @Override public Holder onCreateViewHolder(@NonNull android.view.ViewGroup parent, int viewType) {
@@ -682,7 +702,6 @@ public final class MainActivity extends Activity {
             boolean currentSong = isCurrent(song);
             int queued = songIndex(queue, song);
             h.row.textBlock.setContentDescription(song.title + "，" + song.singer);
-            h.play.setContentDescription("播放 " + song.title + "，" + song.singer);
             setAction(h.add, queueReady && !currentSong && queued < 0);
             setAction(h.top, queueReady && !currentSong && queued >= 0 && queued != firstWaitingIndex());
             setAction(h.remove, queueReady && !currentSong && queued >= 0);
@@ -694,7 +713,7 @@ public final class MainActivity extends Activity {
             h.remove.setContentDescription("从已点删除 " + song.title);
             h.favorite.setContentDescription((starred ? "取消收藏 " : "收藏 ") + song.title);
             h.indicator.setVisibility(currentSong ? View.VISIBLE : View.INVISIBLE);
-            h.indicator.update(currentSong, currentSong && localPlayer.isPlaying());
+            h.updatePlayback(currentSong, true);
         }
         private boolean handleSongActionKey(Holder holder, View focused, int key, KeyEvent event) {
             if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
@@ -753,9 +772,10 @@ public final class MainActivity extends Activity {
         @Override public void onViewRecycled(@NonNull Holder h) { h.indicator.update(false, false); super.onViewRecycled(h); }
         @Override public void onViewAttachedToWindow(@NonNull Holder holder) {
             int position=holder.getBindingAdapterPosition();
-            if (position!=RecyclerView.NO_POSITION && holder.song!=null && isCurrent(holder.song)!=holder.indicator.current)
-                onBindViewHolder(holder,position);
-            if (holder.indicator.current) holder.indicator.invalidate();
+            if (position == RecyclerView.NO_POSITION || holder.song == null) return;
+            boolean selected = isCurrent(holder.song);
+            if (selected != holder.indicator.current) onBindViewHolder(holder,position);
+            else holder.updatePlayback(selected, false);
         }
         void updateVisiblePlayback(RecyclerView view) {
             for (int i=0;i<view.getChildCount();i++) {
@@ -766,7 +786,7 @@ public final class MainActivity extends Activity {
                         boolean selected=isCurrent(h.song);
                         int position=h.getBindingAdapterPosition();
                         if (selected != h.indicator.current && position != RecyclerView.NO_POSITION) onBindViewHolder(h, position);
-                        else h.indicator.update(selected, selected && localPlayer.isPlaying());
+                        else h.updatePlayback(selected, false);
                     }
                 }
             }

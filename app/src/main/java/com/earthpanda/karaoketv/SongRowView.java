@@ -20,8 +20,10 @@ class SongRowView extends FrameLayout {
                 R.drawable.song_action_play, R.drawable.song_action_play_focused,
                 R.drawable.song_action_add, R.drawable.song_action_add_focused,
                 R.drawable.song_action_remove, R.drawable.song_action_remove_focused,
-                R.drawable.song_action_favorite, R.drawable.song_action_favorite_filled
+                R.drawable.song_action_favorite, R.drawable.song_action_favorite_filled,
+                R.drawable.player_pause
         };
+        private static final int PAUSE = RES.length - 1;
         final Bitmap bitmap;
         final Rect[] cells = new Rect[RES.length];
 
@@ -54,7 +56,7 @@ class SongRowView extends FrameLayout {
     final View[] actions;
     final int queueX, buttonSize;
     private String title = "", singer = "";
-    private boolean starred;
+    private boolean starred, playing;
 
     SongRowView(Context context, Icons icons, float scale, int width, int focusColor, int titleColor, int subtitleColor) {
         super(context);
@@ -123,6 +125,12 @@ class SongRowView extends FrameLayout {
 
     boolean translucent;
 
+    void setPlaying(boolean value) {
+        if (playing == value) return;
+        playing = value;
+        invalidate();
+    }
+
     @Override protected void onDraw(Canvas canvas) {
         paint.setColor(hasFocus() ? focusColor : translucent ? 0x66283740 : 0xff1b1e20);
         canvas.drawRoundRect(0, inset, getWidth(), getHeight() - inset, radius, radius, paint);
@@ -135,7 +143,7 @@ class SongRowView extends FrameLayout {
             if (v.getVisibility() != VISIBLE) continue;
             boolean focused = v.isFocused();
             boolean alternate = v == favorite ? starred : focused;
-            int cell = i * 2 + (alternate ? 1 : 0);
+            int cell = v == play && playing ? Icons.PAUSE : i * 2 + (alternate ? 1 : 0);
             int side = focused ? Math.round(iconSize * 1.12f) : iconSize;
             int left = v.getLeft() + (v.getWidth() - side) / 2;
             int y = (getHeight() - side) / 2;
