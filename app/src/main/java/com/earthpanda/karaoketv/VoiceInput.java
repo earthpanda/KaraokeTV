@@ -10,6 +10,7 @@ import static com.earthpanda.karaoketv.VocalProcessor.FRAMES;
 final class VoiceInput {
     private final float[] samples = new float[FRAMES];
     private final VocalProcessor processor = new VocalProcessor();
+    private final VoiceEchoGuard echo = new VoiceEchoGuard();
     private boolean pending, phoneEffects;
     private float level;
     volatile long frames;
@@ -27,6 +28,7 @@ final class VoiceInput {
     private void clear() {
         pending = false;
         processor.reset();
+        echo.reset();
         Arrays.fill(samples, 0);
     }
 
@@ -58,9 +60,13 @@ final class VoiceInput {
         return true;
     }
 
-    synchronized boolean mix(float[] sum, int room) {
-        if (!pending) return false;
+    synchronized boolean mix(float[] sum, int room, VoiceEchoGuard.Playback playback) {
+        if (!pending) {
+            if (level != 0) echo.skip();
+            return false;
+        }
         pending = false;
+        echo.apply(samples, playback);
         processor.process(samples, room, phoneEffects);
         for (int i = 0; i < FRAMES; i++) sum[i] += level * samples[i];
         return true;

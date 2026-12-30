@@ -14,7 +14,6 @@ final class VocalProcessor {
     private static final float BLEND = coefficient(1, .015);
     private float power, gain = 1, ceiling = 1, wet, low, high;
     private final float[] delay = new float[2048];
-    private final VoiceEchoGuard echo = new VoiceEchoGuard();
     private int at;
 
     private static float coefficient(int samples, double seconds) {
@@ -25,7 +24,6 @@ final class VocalProcessor {
         gain = ceiling = 1;
         power = wet = low = high = 0;
         Arrays.fill(delay, 0);
-        echo.reset();
         at = 0;
     }
 
@@ -35,7 +33,6 @@ final class VocalProcessor {
     }
 
     void process(float[] samples, int room, boolean phoneEffects) {
-        if (!phoneEffects) echo.apply(samples);
         // Match the level of an already processed uplink without adding another
         // room effect. Limit makeup gain and leave the quiet reverb tail alone.
         float amount = phoneEffects ? 0 : .55f * room / 100;

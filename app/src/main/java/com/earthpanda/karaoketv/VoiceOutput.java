@@ -16,6 +16,7 @@ final class VoiceOutput {
     private final VoiceInput[] inputs = new VoiceInput[MicRoster.CAPACITY];
     private final float[] sum = new float[FRAMES];
     private final short[] pcm = new short[FRAMES];
+    private final VoiceEchoGuard.Playback playback = new VoiceEchoGuard.Playback();
     private final Runnable failed;
     private AudioTrack player;
     private int count, writes, ticks;
@@ -74,6 +75,7 @@ final class VoiceOutput {
         player = null;
         Arrays.fill(sum, 0);
         Arrays.fill(pcm, (short) 0);
+        playback.reset();
     }
 
     synchronized void disable() {
@@ -88,7 +90,7 @@ final class VoiceOutput {
         try {
             Arrays.fill(sum, 0);
             int active = 0;
-            for (int i = 0; i < count; i++) if (inputs[i].mix(sum, room)) active++;
+            for (int i = 0; i < count; i++) if (inputs[i].mix(sum, room, playback)) active++;
             VoiceInput.render(sum, pcm);
             int offset = 0;
             while (offset < FRAMES) {
@@ -100,6 +102,7 @@ final class VoiceOutput {
                 }
                 offset += n;
             }
+            playback.append(pcm);
             ticks++;
             if (active > 0 && ++writes % 250 == 1 && diagnostic) {
                 Log.i(TAG, "Mixed inputs=" + active + " frames=" + writes

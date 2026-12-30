@@ -2,41 +2,85 @@ package com.earthpanda.karaoketv;
 
 import java.util.Arrays;
 
-/** Detect quiet, delayed copies of the same microphone, without delaying the live signal. */
+/** Compare incoming voice with the recent speaker mix, without delaying new syllables. */
 final class VoiceEchoGuard {
-    // Keep a downsampled comparison window (3 kHz) in memory, local to this mic.
-    private static final int STEP = 16;
+    private static final int STEP = 16; // 48 kHz to 3 kHz for comparison only
     private static final int FRAME = VocalProcessor.FRAMES / STEP;
     private static final int WINDOW = 2 * FRAME;
     private static final int FIRST = 5 * FRAME;
-    private static final int LAST = 36 * FRAME;
+    private static final int LAST = 50 * FRAME;
     private static final int SIZE = LAST + WINDOW;
-    // The second copy avoids wrapping inside the correlation loop.
-    private final float[] history = new float[2 * SIZE];
-    private int cursor;
+
+    /** The output thread owns this reference. It contains only the post-limiter voice mix. */
+    static final class Playback {
+        // Mirror the ring to keep the inner loop contiguous across wraparound.
+        private final float[] history = new float[SIZE * 2];
+        private int cursor;
+
+        void reset() {
+            Arrays.fill(history, 0);
+            cursor = 0;
+        }
+
+        void append(short[] pcm) {
+            for (int i = 0; i < pcm.length; i += STEP) {
+                int sum = 0;
+                for (int j = 0; j < STEP; j++) sum += pcm[i + j];
+                history[cursor] = history[cursor + SIZE] = sum / (32768f * STEP);
+                if (++cursor == SIZE) cursor = 0;
+            }
+        }
+    }
+
+    private final float[] recent = new float[WINDOW];
+    private final float[] levels = new float[SIZE / FRAME];
+    private int tick, matchedDelay;
+    private float similarity, confidence;
     private float envelope = 1;
 
     void reset() {
-        Arrays.fill(history, 0);
-        cursor = 0;
+        Arrays.fill(recent, 0);
+        Arrays.fill(levels, 0);
+        tick = matchedDelay = 0;
         envelope = 1;
     }
 
-    void apply(float[] samples) {
+    void skip() {
+        Arrays.fill(recent, 0);
+        levels[tick] = 0;
+        if (++tick == levels.length) tick = 0;
+        matchedDelay = 0;
+        envelope = 1;
+    }
+
+    void apply(float[] samples, Playback playback) {
+        System.arraycopy(recent, FRAME, recent, 0, FRAME);
         float energy = 0;
-        for (int i = 0; i < samples.length; i += STEP) {
+        for (int i = 0; i < FRAME; i++) {
             float x = 0;
-            for (int j = 0; j < STEP; j++) x += samples[i + j];
+            for (int j = 0; j < STEP; j++) x += samples[i * STEP + j];
             x /= STEP;
-            history[cursor] = history[cursor + SIZE] = x;
-            if (++cursor == SIZE) cursor = 0;
+            recent[FRAME + i] = x;
             energy += x * x;
         }
-        // A loud new syllable should always come through, even over a repeated sound.
-        float mean = energy / FRAME;
-        boolean repeat = mean > .001f * .001f && mean < .045f * .045f &&
-                matches(cursor + SIZE - WINDOW);
-        float target = repeat ? .12f : 1;
+        float current = energy;
+        for (int j = 0; j < FRAME; j++) current += recent[j] * recent[j];
+        levels[tick] = current;
+        int lastDelay = matchedDelay;
+        matchedDelay = energy > FRAME * .001f * .001f && energy < FRAME * .12f * .12f ?
+                findDelay(playback, current) : 0;
+        if (++tick == levels.length) tick = 0;
+        // A partial match can be a new singer over a return. Preserve that input
+        // and only apply the full reduction for a strongly correlated frame.
+        if (matchedDelay == 0) confidence = 0;
+        else if (Math.abs(matchedDelay - lastDelay) >= FRAME || similarity >= .84f) confidence = similarity;
+        else confidence += .45f * (similarity - confidence);
+        float evidence = Math.min(confidence, similarity + .08f);
+        // Tolerate a brief loss of correlation while the return delay stays stable.
+        if (envelope < .4f && Math.abs(matchedDelay - lastDelay) < FRAME)
+            evidence += .10f;
+        float reduction = Math.max(0, Math.min(1, (evidence - .68f) / .06f));
+        float target = 1 - .90f * reduction;
         if (target == 1 && envelope == 1) return;
         float step = (target - envelope) / 120;
         for (int i = 0; i < samples.length; i++) {
@@ -46,22 +90,39 @@ final class VoiceEchoGuard {
         envelope = target;
     }
 
-    private boolean matches(int now) {
-        float current = 0;
-        for (int j = 0; j < WINDOW; j++) current += history[now+j] * history[now+j];
-        float reference = 0;
+    private int findDelay(Playback playback, float current) {
+        float[] ref = playback.history;
+        // The current input is mixed before this tick's output is written.
+        int now = playback.cursor + SIZE - WINDOW + FRAME;
         int start = now - LAST;
-        for (int j = 0; j < WINDOW; j++) reference += history[start+j] * history[start+j];
+        int bestDelay = 0;
+        float bestScore = .70f * .70f;
+        float energy = 0;
+        for (int j = 0; j < WINDOW; j++) energy += ref[start+j] * ref[start+j];
         for (int pos = start; pos <= now - FIRST; pos++) {
-            // Require a much stronger earlier event. This protects sustained notes
-            // and keeps quiet voices at full gain when there is no matching return.
-            if (reference > 5 * current) {
-                float dot = 0;
-                for (int j = 0; j < WINDOW; j++) dot += history[now+j] * history[pos+j];
-                if (dot * dot > .78f * .78f * current * reference) return true;
+            int delay = now - pos;
+            // A small change of the transport delay is normal during a phrase.
+            boolean tracking = matchedDelay > 0 && Math.abs(delay - matchedDelay) < FRAME;
+            if (energy > (tracking ? 3 : 5) * current) {
+                // A sustained quiet note can match its own amplified output. Require
+                // a drop in mic level, or a return from an otherwise quiet mic.
+                int lag = (delay + FRAME / 2) / FRAME;
+                float previous = levels[(tick + levels.length - lag) % levels.length];
+                if (tracking || previous > 1.6f * current || previous < .15f * current || energy > 30 * current) {
+                    float dot = 0;
+                    for (int j = 0; j < WINDOW; j++) dot += recent[j] * ref[pos+j];
+                    float correlation = dot * dot / (current * energy);
+                    float score = tracking ? correlation * 1.35f : correlation;
+                    if (score > bestScore) {
+                        // A much quieter copy can be distorted by the room and codec.
+                        similarity = previous > 9 * current && energy > 45 * current ? correlation * 1.18f : correlation;
+                        bestScore = score;
+                        bestDelay = delay;
+                    }
+                }
             }
-            reference += history[pos+WINDOW] * history[pos+WINDOW] - history[pos] * history[pos];
+            energy += ref[pos+WINDOW] * ref[pos+WINDOW] - ref[pos] * ref[pos];
         }
-        return false;
+        return bestDelay;
     }
 }

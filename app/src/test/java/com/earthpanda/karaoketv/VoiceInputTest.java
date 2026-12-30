@@ -10,6 +10,7 @@ import static com.earthpanda.karaoketv.VocalProcessor.FRAMES;
 import static org.junit.Assert.*;
 
 public class VoiceInputTest {
+    private static final VoiceEchoGuard.Playback SILENCE = new VoiceEchoGuard.Playback();
     private static ByteBuffer frame(int rate, int channels, double amplitude) {
         ByteBuffer data = ByteBuffer.allocateDirect(rate / 100 * channels * 2).order(ByteOrder.nativeOrder());
         for (int i = 0; i < rate / 100; i++) {
@@ -27,8 +28,8 @@ public class VoiceInputTest {
             Arrays.fill(sum, 0);
             assertTrue(input.receive(buffer, 16, 48000, 1, FRAMES));
             assertEquals(0, buffer.position());
-            assertTrue(input.mix(sum, room));
-            assertFalse(input.mix(sum, room));
+            assertTrue(input.mix(sum, room, SILENCE));
+            assertFalse(input.mix(sum, room, SILENCE));
         }
         return sum;
     }
@@ -71,7 +72,7 @@ public class VoiceInputTest {
         assertTrue(rms(run(input, 0, 1, 75)) > .001);
         assertTrue(input.receive(frame(48000, 1, .1), 16, 48000, 1, FRAMES));
         input.setLevel(0);
-        assertFalse(input.mix(new float[FRAMES], 75));
+        assertFalse(input.mix(new float[FRAMES], 75, SILENCE));
         input.setLevel(1);
         assertEquals(0, rms(run(input, 0, 1, 75)), 0);
     }
@@ -87,7 +88,7 @@ public class VoiceInputTest {
             for (int channels : new int[]{1, 2}) {
                 assertTrue(input.receive(frame(rate, channels, .4), 16, rate, channels, rate / 100));
                 float[] sum = new float[FRAMES];
-                assertTrue(input.mix(sum, 0));
+                assertTrue(input.mix(sum, 0, SILENCE));
                 float[] mono = run(reference, .4, 1, 0);
                 assertEquals(rms(mono), rms(sum), .004);
                 for (int j = 0; j < FRAMES - 6; j++) assertEquals(mono[j], sum[j], .009);
@@ -95,7 +96,7 @@ public class VoiceInputTest {
         }
         assertFalse(input.receive(ByteBuffer.allocate(8), 16, 48000, 1, FRAMES));
         assertFalse(input.receive(frame(48000, 1, 0), 32, 48000, 1, FRAMES));
-        assertFalse(input.mix(new float[FRAMES], 0));
+        assertFalse(input.mix(new float[FRAMES], 0, SILENCE));
     }
 
     @Test public void fourSynchronizedPeaksCannotOverflowAndQuietPhrasesRecover() {
@@ -105,7 +106,7 @@ public class VoiceInputTest {
             in.setLevel(VoiceMix.scale(4));
             double soft = rms(run(in, .03, 40, 0));
             assertTrue(in.receive(frame(48000, 1, 1), 16, 48000, 1, FRAMES));
-            assertTrue(in.mix(sum, 100));
+            assertTrue(in.mix(sum, 100, SILENCE));
             assertTrue(rms(run(in, .03, 20, 0)) > .8 * soft);
         }
         short[] out = new short[FRAMES];
