@@ -81,6 +81,55 @@ public class VoiceEchoGuardTest {
         }
     }
 
+    @Test public void varyingVowelDoesNotTriggerDeepCutsInEitherMode() {
+        for (boolean effects : new boolean[]{false, true}) {
+            VoiceInput mic = new VoiceInput(), control = new VoiceInput();
+            mic.setPhoneEffects(effects);
+            control.setPhoneEffects(effects);
+            mic.setLevel(1);
+            control.setLevel(1);
+            VoiceEchoGuard.Playback playback = new VoiceEchoGuard.Playback();
+            VoiceEchoGuard.Playback silent = new VoiceEchoGuard.Playback();
+            ByteBuffer input = ByteBuffer.allocate(FRAMES * 2).order(ByteOrder.nativeOrder());
+            float[] mix = new float[FRAMES];
+            short[] pcm = new short[FRAMES];
+            double previousDb = 0;
+            for (int frame = 0; frame < 400; frame++) {
+                // Both inputs get the same continuous vowel with pitch and level changes.
+                // Only the detector sees the loudspeaker reference. No sound leaks back.
+                input.clear();
+                for (int i = 0; i < FRAMES; i++) {
+                    double t = (frame * FRAMES + i) / 48000.0;
+                    double p = 2 * Math.PI * (207 * t + 1.7 * Math.sin(7 * t) + .4 * Math.sin(23 * t));
+                    double vowel = 1.16 * Math.sin(p) + .61 * Math.sin(2 * p)
+                            + .45 * Math.sin(3 * p) + .27 * Math.cos(4 * p);
+                    double gain = .065 + .135 * Math.pow(.5 + .5 * Math.cos(8 * Math.PI * t), 1.25);
+                    input.putShort((short) Math.round(32767 * vowel * gain));
+                }
+                input.flip();
+                double reference = outputEnergy(control, silent, input, mix, pcm);
+                double actual = outputEnergy(mic, playback, input, mix, pcm);
+                playback.append(pcm);
+                if (reference == 0) continue;
+                double db = 10 * Math.log10(actual / reference);
+                assertEquals("level at frame " + frame, 0, db, 3);
+                assertEquals("change at frame " + frame, previousDb, db, 3);
+                previousDb = db;
+            }
+        }
+    }
+
+    private static double outputEnergy(VoiceInput mic, VoiceEchoGuard.Playback ref,
+                                       ByteBuffer input, float[] mix, short[] pcm) {
+        Arrays.fill(mix, 0);
+        assertTrue(mic.receive(input, 16, 48000, 1, FRAMES));
+        assertTrue(mic.mix(mix, 0, ref));
+        VoiceInput.render(mix, pcm);
+        double energy = 0;
+        for (short value : pcm) energy += value * (double) value;
+        return energy;
+    }
+
     @Test public void speakerReturnIsReducedWithAndWithoutPhoneReverb() {
         for (boolean effects : new boolean[]{false, true}) {
             for (int lag : new int[]{167, 398}) {

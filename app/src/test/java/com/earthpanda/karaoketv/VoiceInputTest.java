@@ -29,8 +29,9 @@ public class VoiceInputTest {
             assertTrue(input.receive(buffer, 16, 48000, 1, FRAMES));
             assertEquals(0, buffer.position());
             assertTrue(input.mix(sum, room, SILENCE));
-            assertFalse(input.mix(sum, room, SILENCE));
         }
+        // A second mix is a missing 10 ms frame. Only simulate it after the stream.
+        assertFalse(input.mix(sum, room, SILENCE));
         return sum;
     }
 
@@ -46,7 +47,7 @@ public class VoiceInputTest {
         b.setLevel(1);
         double low = rms(run(a, .105, 70, 0)), high = rms(run(b, .163, 70, 0));
         assertTrue(low > .18 && high > low && 20 * Math.log10(high / low) < 1.2);
-        assertEquals(.001 / Math.sqrt(2), rms(run(a, .001, 40, 0)), .00001);
+        assertEquals(.16 * .001 / Math.sqrt(2), rms(run(a, .001, 70, 0)), .00001);
         assertEquals(0, rms(run(a, 0, 1, 0)), 0);
     }
 
@@ -58,11 +59,28 @@ public class VoiceInputTest {
         double wet = rms(run(input, .18, 60, 100));
         assertTrue(Math.abs(20 * Math.log10(wet / dry)) < 1);
         assertEquals(0, rms(run(input, 0, 1, 100)), 0);
-        assertEquals(.75 * .003 / Math.sqrt(2), rms(run(input, .003, 60, 100)), .00001);
+        assertEquals(.16 * .75 * .003 / Math.sqrt(2), rms(run(input, .003, 60, 100)), .00001);
         input.setPhoneEffects(false);
         assertTrue(rms(run(input, .15, 60, 0)) > .15);
         input.setPhoneEffects(true);
         assertEquals(0, rms(run(input, 0, 1, 100)), 0);
+    }
+
+    @Test public void gatePrecedesMakeupGainAndResetsOnMuteAndModeChange() {
+        VoiceInput input = new VoiceInput();
+        input.setLevel(1);
+        for (boolean effects : new boolean[]{false, true}) {
+            input.setPhoneEffects(effects);
+            // A -40 dBFS signal used to trigger full amplification in dry mode.
+            double quiet = rms(run(input, .01414, 1, 0));
+            assertEquals(.0016, quiet, .00005);
+            assertTrue(rms(run(input, .15, 60, 0)) > .17);
+            assertTrue(rms(run(input, .01414, 1, 0)) > 5 * quiet);
+            input.setLevel(0);
+            input.setLevel(1);
+            assertEquals(quiet, rms(run(input, .01414, 1, 0)), .00001);
+            run(input, .15, 60, 0);
+        }
     }
 
     @Test public void reverbAndPendingAudioCannotSurviveMute() {

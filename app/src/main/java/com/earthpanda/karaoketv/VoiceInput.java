@@ -11,6 +11,7 @@ final class VoiceInput {
     private final float[] samples = new float[FRAMES];
     private final VocalProcessor processor = new VocalProcessor();
     private final VoiceEchoGuard echo = new VoiceEchoGuard();
+    private final VoiceNoiseGate gate = new VoiceNoiseGate();
     private boolean pending, phoneEffects;
     private float level;
     volatile long frames;
@@ -29,6 +30,7 @@ final class VoiceInput {
         pending = false;
         processor.reset();
         echo.reset();
+        gate.reset();
         Arrays.fill(samples, 0);
     }
 
@@ -62,11 +64,15 @@ final class VoiceInput {
 
     synchronized boolean mix(float[] sum, int room, VoiceEchoGuard.Playback playback) {
         if (!pending) {
-            if (level != 0) echo.skip();
+            if (level != 0) {
+                echo.skip();
+                gate.skip();
+            }
             return false;
         }
         pending = false;
         echo.apply(samples, playback);
+        gate.apply(samples);
         processor.process(samples, room, phoneEffects);
         for (int i = 0; i < FRAMES; i++) sum[i] += level * samples[i];
         return true;

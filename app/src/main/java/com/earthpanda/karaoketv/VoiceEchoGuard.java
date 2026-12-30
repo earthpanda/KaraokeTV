@@ -10,6 +10,8 @@ final class VoiceEchoGuard {
     private static final int FIRST = 5 * FRAME;
     private static final int LAST = 50 * FRAME;
     private static final int SIZE = LAST + WINDOW;
+    private static final float STRONG_ENERGY = FRAME * .16f * .16f;
+    private static final int STRONG_HOLD = 16; // 160 ms for a softer syllable after a loud vowel
 
     /** The output thread owns this reference. It contains only the post-limiter voice mix. */
     static final class Playback {
@@ -35,6 +37,7 @@ final class VoiceEchoGuard {
     private final float[] recent = new float[WINDOW];
     private final float[] levels = new float[SIZE / FRAME];
     private int tick, matchedDelay;
+    private int phraseFrames, strongFramesLeft;
     private float similarity, confidence;
     private float envelope = 1;
 
@@ -42,12 +45,16 @@ final class VoiceEchoGuard {
         Arrays.fill(recent, 0);
         Arrays.fill(levels, 0);
         tick = matchedDelay = 0;
+        phraseFrames = strongFramesLeft = 0;
         envelope = 1;
     }
 
     void skip() {
         Arrays.fill(recent, 0);
         levels[tick] = 0;
+        // A missing decoder frame gives no evidence of a pause.
+        if (phraseFrames > 0) phraseFrames = Math.min(phraseFrames + 1, levels.length);
+        if (strongFramesLeft > 0) strongFramesLeft--;
         if (++tick == levels.length) tick = 0;
         matchedDelay = 0;
         envelope = 1;
@@ -66,6 +73,8 @@ final class VoiceEchoGuard {
         float current = energy;
         for (int j = 0; j < FRAME; j++) current += recent[j] * recent[j];
         levels[tick] = current;
+        phraseFrames = energy >= FRAME * .012f * .012f ? Math.min(phraseFrames + 1, levels.length) : 0;
+        strongFramesLeft = energy > STRONG_ENERGY ? STRONG_HOLD : Math.max(0, strongFramesLeft - 1);
         int lastDelay = matchedDelay;
         matchedDelay = energy > FRAME * .001f * .001f && energy < FRAME * .12f * .12f ?
                 findDelay(playback, current) : 0;
@@ -80,11 +89,22 @@ final class VoiceEchoGuard {
         if (envelope < .4f && Math.abs(matchedDelay - lastDelay) < FRAME)
             evidence += .10f;
         float reduction = Math.max(0, Math.min(1, (evidence - .68f) / .06f));
+        // A vowel can correlate with a louder part of itself as its pitch and level
+        // vary. Limit the cut to about 1.2 dB only within the same continuous phrase.
+        boolean samePhrase = matchedDelay > 0 && matchedDelay < phraseFrames * FRAME;
+        if (samePhrase && strongFramesLeft > 0 && current > WINDOW * .035f * .035f) {
+            reduction *= .14f;
+        }
         float target = 1 - .90f * reduction;
         if (target == 1 && envelope == 1) return;
-        float step = (target - envelope) / 120;
+        // Ease out while the same phrase still matches. Release promptly for new input.
+        if (samePhrase && target > envelope) {
+            target = Math.min(target, envelope * 1.4f);
+        }
+        int ramp = phraseFrames > 3 && strongFramesLeft > 0 ? samples.length : 120;
+        float step = (target - envelope) / ramp;
         for (int i = 0; i < samples.length; i++) {
-            if (i < 120) envelope += step;
+            if (i < ramp) envelope += step;
             samples[i] *= envelope;
         }
         envelope = target;
