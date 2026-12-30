@@ -14,6 +14,7 @@ final class VocalProcessor {
     private static final float BLEND = coefficient(1, .015);
     private float power, gain = 1, ceiling = 1, wet, low, high;
     private final float[] delay = new float[2048];
+    private final VoiceEchoGuard echo = new VoiceEchoGuard();
     private int at;
 
     private static float coefficient(int samples, double seconds) {
@@ -24,21 +25,32 @@ final class VocalProcessor {
         gain = ceiling = 1;
         power = wet = low = high = 0;
         Arrays.fill(delay, 0);
+        echo.reset();
         at = 0;
     }
 
     // Work in short blocks inside the current packet. No lookahead or extra packet delay.
     void process(float[] samples, int room) {
-        float amount = .55f * room / 100;
+        process(samples, room, false);
+    }
+
+    void process(float[] samples, int room, boolean phoneEffects) {
+        if (!phoneEffects) echo.apply(samples);
+        // Match the level of an already processed uplink without adding another
+        // room effect. Limit makeup gain and leave the quiet reverb tail alone.
+        float amount = phoneEffects ? 0 : .55f * room / 100;
+        double floor = phoneEffects ? .009 : .003;
+        double range = phoneEffects ? .021 : .007;
+        double maxGain = phoneEffects ? 2.6 : 4.5;
         for (int i = 0; i < FRAMES; i += BLOCK) {
             float energy = 0;
             for (int j = i; j < i + BLOCK; j++) energy += samples[j] * samples[j];
             energy /= BLOCK;
             power += (energy - power) * POWER;
             double rms = Math.sqrt(power);
-            double t = Math.max(0, Math.min(1, (rms - .0015) / .005));
-            double target = Math.max(.85, Math.min(4.5, Math.pow(.35 / Math.max(.0015, rms), .78)));
-            float wanted = energy < .0015 * .0015 ? 1 : (float) (1 + t * t * (3 - 2 * t) * (target - 1));
+            double t = Math.max(0, Math.min(1, (rms - floor) / range));
+            double target = Math.max(.85, Math.min(maxGain, Math.pow(.35 / Math.max(floor, rms), .78)));
+            float wanted = energy < floor * floor ? 1 : (float) (1 + t * t * (3 - 2 * t) * (target - 1));
             float step = (wanted - gain) * (wanted < gain ? ATTACK : RELEASE) / BLOCK;
             for (int j = i; j < i + BLOCK; j++) {
                 gain += step;

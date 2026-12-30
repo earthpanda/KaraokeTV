@@ -49,11 +49,15 @@ public class VoiceInputTest {
         assertEquals(0, rms(run(a, 0, 1, 0)), 0);
     }
 
-    @Test public void existingPhoneEffectsAreNotProcessedTwice() {
+    @Test public void phoneEffectsMatchTheDryLevelWithoutAnotherReverb() {
         VoiceInput input = new VoiceInput();
         input.setLevel(.75);
+        double dry = rms(run(input, .15, 60, 0));
         input.setPhoneEffects(true);
-        assertEquals(.75 * .15 / Math.sqrt(2), rms(run(input, .15, 60, 100)), .00001);
+        double wet = rms(run(input, .18, 60, 100));
+        assertTrue(Math.abs(20 * Math.log10(wet / dry)) < 1);
+        assertEquals(0, rms(run(input, 0, 1, 100)), 0);
+        assertEquals(.75 * .003 / Math.sqrt(2), rms(run(input, .003, 60, 100)), .00001);
         input.setPhoneEffects(false);
         assertTrue(rms(run(input, .15, 60, 0)) > .15);
         input.setPhoneEffects(true);
@@ -76,12 +80,17 @@ public class VoiceInputTest {
         VoiceInput input = new VoiceInput();
         input.setLevel(1);
         input.setPhoneEffects(true);
+        VoiceInput reference = new VoiceInput();
+        reference.setLevel(1);
+        reference.setPhoneEffects(true);
         for (int rate : new int[]{8000, 16000, 24000, 32000, 44100, 48000}) {
             for (int channels : new int[]{1, 2}) {
                 assertTrue(input.receive(frame(rate, channels, .4), 16, rate, channels, rate / 100));
                 float[] sum = new float[FRAMES];
                 assertTrue(input.mix(sum, 0));
-                assertEquals(.4 / Math.sqrt(2), rms(sum), .003);
+                float[] mono = run(reference, .4, 1, 0);
+                assertEquals(rms(mono), rms(sum), .004);
+                for (int j = 0; j < FRAMES - 6; j++) assertEquals(mono[j], sum[j], .009);
             }
         }
         assertFalse(input.receive(ByteBuffer.allocate(8), 16, 48000, 1, FRAMES));

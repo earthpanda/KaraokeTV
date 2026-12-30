@@ -61,7 +61,7 @@ final class VoiceInput {
     synchronized boolean mix(float[] sum, int room) {
         if (!pending) return false;
         pending = false;
-        if (!phoneEffects) processor.process(samples, room);
+        processor.process(samples, room, phoneEffects);
         for (int i = 0; i < FRAMES; i++) sum[i] += level * samples[i];
         return true;
     }
