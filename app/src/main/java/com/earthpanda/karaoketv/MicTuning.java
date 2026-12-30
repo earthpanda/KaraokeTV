@@ -2,7 +2,7 @@ package com.earthpanda.karaoketv;
 
 /** The receiver remembers the last deliberate edit to each control across sessions. */
 final class MicTuning {
-    static final MicTuning DEFAULT = new MicTuning(100, 35, 20, true);
+    static final MicTuning DEFAULT = new MicTuning(85, 40, 25, true);
     final int voice, mv, reverb;
     final boolean singing;
 

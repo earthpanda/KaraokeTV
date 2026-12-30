@@ -16,6 +16,7 @@ import java.util.concurrent.*;
 import java.util.function.Consumer;
 
 import com.earthpanda.karaoketv.CatalogStore.Song;
+import com.earthpanda.karaoketv.PhoneSearch.Page;
 
 /** The TV owns all playable identifiers. Guests can only add a result issued to them. */
 final class PhoneSongs {
@@ -24,7 +25,7 @@ final class PhoneSongs {
         String queueAction(Song song,String action,int generation);
         Snapshot read(int offset);
     }
-    static final int SIZE = 20;
+    static final int SIZE = PhoneSearch.SIZE;
     static final class Snapshot {
         Song current;
         String state;
@@ -40,45 +41,12 @@ final class PhoneSongs {
                 task.run();
             }, "phone-catalog"));
     private final ExecutorService snapshots=Executors.newSingleThreadExecutor();
-    private final LinkedHashMap<String,Page> cache = new LinkedHashMap<>();
-    private final ConcurrentMap<String,CompletableFuture<Page>> fetching = new ConcurrentHashMap<>();
+    private final SongSearch search;
     private volatile boolean stopped;
 
-    PhoneSongs(VideoIndex index, Host host) { this.index=index; this.host=host; }
+    PhoneSongs(SongSearch search,VideoIndex index, Host host) { this.search=search; this.index=index; this.host=host; }
     void close() { stopped=true; pool.shutdownNow(); snapshots.shutdownNow(); }
 
-    private static final class Page {
-        final long created = SystemClock.elapsedRealtime();
-        final List<Song> rows = new ArrayList<>();
-        boolean more;
-    }
-
-    private Page online(String query,int page) throws Exception {
-        String key=page+"/"+query;
-        synchronized(cache) {
-            Page hit=cache.get(key);
-            if (hit!=null && SystemClock.elapsedRealtime()-hit.created<60000) return hit;
-        }
-        CompletableFuture<Page> future=new CompletableFuture<>();
-        CompletableFuture<Page> prior=fetching.putIfAbsent(key,future);
-        if (prior!=null) return prior.get(17,TimeUnit.SECONDS);
-        try {
-            KugouSource.Page data=KugouSource.fetch(query,page,SIZE,query.isEmpty()?ChartTab.ALL[0].id:0);
-            Page result=new Page();
-            for (Song song:data.songs) if (song.hasVideoReference) result.rows.add(song);
-            for (Song song:data.songs) if (!song.hasVideoReference) result.rows.add(song);
-            result.more=data.rawCount>=SIZE;
-            synchronized(cache) {
-                cache.put(key,result);
-                if (cache.size()>32) cache.remove(cache.keySet().iterator().next());
-            }
-            future.complete(result);
-            return result;
-        } catch(Exception error) {
-            future.completeExceptionally(error);
-            throw error;
-        } finally { fetching.remove(key,future); }
-    }
 
     private static String shortText(String s) {
         return s.length()>80?s.substring(0,s.offsetByCodePoints(0,Math.min(80,s.codePointCount(0,s.length())))):s;
@@ -89,12 +57,13 @@ final class PhoneSongs {
     }
 
     final class Guest {
-        private final LinkedHashMap<String,Song> choices=new LinkedHashMap<>();
+        private final LinkedHashMap<String,Song> localChoices=new LinkedHashMap<>();
         // Tokens are stable while the same song remains visible. A stale tap never targets a row number.
         private final LinkedHashMap<String,Song> waiting=new LinkedHashMap<>();
         private long lastAdd,lastRead,lastList;
         private volatile boolean gone;
         private volatile int latest;
+        private final PhoneSearch pages = new PhoneSearch(search::load);
         void close() { gone=true; }
 
         void receive(String text, Consumer<byte[]> send) {
@@ -109,8 +78,9 @@ final class PhoneSongs {
                 if ("add".equals(op)) {
                     if(now-lastAdd<400) throw new IllegalArgumentException();
                     lastAdd=now;
-                    Song song;
-                    synchronized(choices) { song=choices.get(body); }
+                    Song local;
+                    synchronized(localChoices) { local=localChoices.get(body); }
+                    Song song=local!=null ? local : pages.choice(body);
                     if(song==null) { reply.accept("{\"error\":\"请刷新列表后再点歌\"}"); return; }
                     ui.post(()->{
                         if (!gone && !stopped) reply.accept("{\"result\":"+JSONObject.quote(host.add(song))+"}");
@@ -154,14 +124,14 @@ final class PhoneSongs {
                                         waiting.clear();
                                         waiting.putAll(visible);
                                     }
-                                    reply.accept(new JSONObject().put("rows",rows).put("total",snapshot.count)
+                                    reply.accept(new JSONObject().put("rows",rows).put("total",snapshot.count).put("artistSearch",true)
                                             .put("current",snapshot.current==null?null:describe(snapshot.current))
                                             .put("generation",snapshot.generation).put("state",snapshot.state).toString());
                                 } catch(Exception error) { reply.accept("{\"error\":\"已点列表读取失败\"}"); }
                             });
                         } catch(RejectedExecutionException e) { reply.accept("{\"error\":\"请稍后重试\"}"); }
                     });
-                } else if ("list".equals(op) || "local".equals(op)) {
+                } else if ("list".equals(op) || "local".equals(op) || "artists".equals(op) || "artist".equals(op)) {
                     if(now-lastList<180) throw new IllegalArgumentException();
                     lastList=now;
                     String[] args=body.split("\n",2);
@@ -172,24 +142,43 @@ final class PhoneSongs {
                     pool.execute(()->{
                         if(gone || stopped || request!=latest) return;
                         try {
+                            if("artists".equals(op)){
+                                List<Integer> matches=ArtistCatalog.browse(query);
+                                JSONArray names=new JSONArray();
+                                int start=(page-1)*SIZE;
+                                for(int i=start;i<Math.min(matches.size(),start+SIZE);i++)
+                                    names.put(ArtistCatalog.NAMES[matches.get(i)]);
+                                reply.accept(new JSONObject().put("names",names).put("more",start+SIZE<matches.size()).toString());
+                                return;
+                            }
                             Page data;
                             if("local".equals(op)) {
                                 data=new Page();
+                                data.offset=(page-1)*SIZE;
                                 List<Song> rows=index.phonePage(query,(page-1)*SIZE,SIZE+1);
                                 data.more=rows.size()>SIZE;
                                 data.rows.addAll(rows.subList(0,Math.min(rows.size(),SIZE)));
-                            } else data=online(query,page);
+                            } else {
+                                boolean artist = "artist".equals(op);
+                                if (artist && !ArtistCatalog.contains(query)) throw new IllegalArgumentException();
+                                data = pages.load(query, page, artist, () -> !gone && !stopped && request == latest);
+                            }
                             if(gone || stopped || request!=latest) return;
                             JSONArray rows=new JSONArray();
-                            for(Song song:data.rows) {
-                                String token=UUID.randomUUID().toString();
-                                synchronized(choices) {
-                                    choices.put(token,song);
-                                    if(choices.size()>400) choices.remove(choices.keySet().iterator().next());
-                                }
+                            for(int i=0;i<data.rows.size();i++) {
+                                Song song=data.rows.get(i);
+                                String token;
+                                if ("local".equals(op)) {
+                                    token=UUID.randomUUID().toString();
+                                    synchronized(localChoices) {
+                                        localChoices.put(token,song);
+                                        if(localChoices.size()>400) localChoices.remove(localChoices.keySet().iterator().next());
+                                    }
+                                } else token=data.tokens.get(i);
                                 rows.put(describe(song).put("id",token));
                             }
-                            reply.accept(new JSONObject().put("rows",rows).put("more",data.more).toString());
+                            reply.accept(new JSONObject().put("rows",rows).put("more",data.more)
+                                    .put("offset",data.offset).put("offline",data.offline).put("limited",data.limited).toString());
                         } catch(Exception error) { reply.accept("{\"error\":\"曲库暂时不可用，请重试\"}"); }
                     });
                 } else throw new IllegalArgumentException();

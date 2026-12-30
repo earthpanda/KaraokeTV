@@ -66,6 +66,33 @@ final class MicSession {
     private volatile MicTuning tuning = MicTuning.DEFAULT;
     private long networkLostAt;
     private int lastMvVolume = -1;
+    private boolean gainPending;
+    private java.util.concurrent.ScheduledFuture<?> restoreMusic;
+
+    private void adjustVoices() {
+        if (gainPending || closed) return;
+        double power = 0;
+        for (Call call : calls.values()) {
+            double voice = call.requestedGain();
+            power += voice*voice;
+        }
+        double scale = VoiceMix.scale(power);
+        boolean moving = false;
+        for (Call call : calls.values()) {
+            if (call.track == null) continue;
+            double target = call.requestedGain()*scale;
+            double next = VoiceMix.step(call.gain,target);
+            call.setGain(next);
+            moving |= next != target;
+        }
+        if (moving) {
+            gainPending = true;
+            worker.schedule(() -> {
+                gainPending = false;
+                if (!closed && relay!=null) adjustVoices();
+            }, 16, TimeUnit.MILLISECONDS);
+        }
+    }
 
     MicSession(Context context, PhoneSongs songs, Listener listener) {
         this.songs = songs;
@@ -124,6 +151,22 @@ final class MicSession {
                 level = tuning.mv;
                 break;
             }
+        }
+        // Avoid a brief music surge during a quick mute, handoff or reconnect.
+        if (level<100 || relay==null) {
+            if (restoreMusic!=null) restoreMusic.cancel(false);
+            restoreMusic=null;
+        } else if (lastMvVolume>=0 && lastMvVolume<100) {
+            if (restoreMusic==null) {
+                restoreMusic=worker.schedule(() -> {
+                    if (!closed && relay!=null) {
+                        lastMvVolume=-1;
+                        status();
+                    }
+                    restoreMusic=null;
+                }, 1100, TimeUnit.MILLISECONDS);
+            }
+            level=lastMvVolume;
         }
         MicRoster.Seat[] seats = relay == null ? new MicRoster.Seat[MicRoster.CAPACITY] : roster.snapshot();
         if (state.equals(lastState) && level == lastMvVolume && Arrays.equals(lastSeats, seats)) return;
@@ -262,7 +305,7 @@ final class MicSession {
         call.hasLevel = true;
         call.muted = muted;
         call.volume = voice;
-        call.applyVolume();
+        if (voice==0) call.setGain(0);
         status();
         return mix ? call.received + ":" + tuning.mv + ":" + roster.find(call.id).number : Long.toString(call.received);
     }
@@ -303,6 +346,7 @@ final class MicSession {
     }
 
     private void status() {
+        adjustVoices();
         int active = 0, connected = 0;
         for (Call call : calls.values()) {
             MicRoster.State state = call.state();
@@ -384,7 +428,7 @@ final class MicSession {
                 if (receiver.track() instanceof AudioTrack) track = (AudioTrack) receiver.track();
             }
             if (orders == null && track == null) throw new IOException();
-            applyVolume();
+            setGain(0);
             SdpResult answer = new SdpResult();
             peer.createAnswer(answer, new MediaConstraints());
             SdpResult outgoing = new SdpResult();
@@ -430,7 +474,15 @@ final class MicSession {
             });
         }
 
-        void applyVolume() { if (track != null) track.setVolume(muted ? 0 : volume / 100.0); }
+        double gain=-1;
+        double requestedGain() {
+            return !muted && track!=null && connected && hasAudioOrStarting() ? volume/100.0 : 0;
+        }
+        void setGain(double next) {
+            if (track==null || gain==next) return;
+            track.setVolume(next);
+            gain=next;
+        }
         MicRoster.State state() {
             if (!connected) return reconnecting || connectedAt != 0 ? MicRoster.State.RECONNECTING : MicRoster.State.JOINING;
             if (SystemClock.elapsedRealtime() - lastSeen > 5500) return MicRoster.State.RECONNECTING;

@@ -87,6 +87,7 @@ public final class MainActivity extends Activity {
         @Override protected int sizeOf(Integer key, Bitmap value) { return value.getByteCount(); }
     };
     private CatalogStore catalog;
+    private SongSearch songSearch;
     private QueueStore queueStore;
     private QueueStore favoritesStore;
     private boolean queueReady = false;
@@ -120,7 +121,7 @@ public final class MainActivity extends Activity {
     private Runnable pendingSearchInput, pendingSearchTab;
     private boolean browseIsSearchData = false;
     private final ArrayList<CatalogStore.Song> browseSongs = new ArrayList<>();
-    private static final int PAGE_SIZE = 30;
+    private static final int PAGE_SIZE = SongSearch.SIZE;
     private final BrowseOrder browseOrder = new BrowseOrder();
     private int browseNextPage = 1;
     private boolean browseCached, browseContinue;
@@ -224,6 +225,7 @@ public final class MainActivity extends Activity {
             if (newFocus == root || newFocus == null) scheduleFocusRecovery();
         });
         catalog = new CatalogStore(this);
+        songSearch = new SongSearch(catalog);
         queueStore = new QueueStore(this);
         favoritesStore = new QueueStore(this, "favorite_songs");
         localPlayer = new LocalVideoPlayer(this, new LocalVideoPlayer.Events() {
@@ -1512,14 +1514,6 @@ public final class MainActivity extends Activity {
         else render(wanted);
         if (!(page.equals("search") && browseQuery.isEmpty())) loadBrowsePage();
     }
-    private boolean singerMatches(String value, String expected) {
-        if (value == null || expected == null) return false;
-        for (String part : value.split("[,，、/／&＆;；]+")) {
-            if (part.trim().equalsIgnoreCase(expected.trim())) return true;
-            if ("邓紫棋".equals(expected) && "G.E.M.邓紫棋".equalsIgnoreCase(part.trim())) return true;
-        }
-        return false;
-    }
     private void loadBrowsePage() { loadBrowsePage(2); }
     private void loadBrowsePage(int extraPages) {
         if (browseLoading || !browseHasMore) return;
@@ -1530,31 +1524,12 @@ public final class MainActivity extends Activity {
         browseLoading = true; browseMessage = ""; updateBrowseStatus();
         io.execute(() -> {
             if (generation != queryGeneration) return;
-            List<CatalogStore.Song> result = new ArrayList<>();
-            KugouSource.Page response = null;
-            try {
-                response = KugouSource.fetch(requestedQuery, requestedPage, PAGE_SIZE, rankId);
-            } catch (Exception error) {
-                if (requestedPage == 1 && rankId == 0) {
-                    try { result = catalog.search(requestedQuery, 0, PAGE_SIZE); }
-                    catch (Exception cacheError) { android.util.Log.w("Catalog", "Cannot read cached songs"); }
-                }
-            }
+            SongSearch.Result result=songSearch.load(requestedQuery,requestedPage,rankId,requestedScreen.equals("artist"));
             if (generation != queryGeneration) return;
-            final boolean online = response != null;
-            final int sourceCount = online ? response.rawCount : 0;
-            if (online) {
-                result = response.songs;
-                try { catalog.saveKugou(result); }
-                catch (Exception cacheError) { android.util.Log.w("Catalog", "Cannot save song metadata"); }
-            }
-            if (requestedScreen.equals("artist")) {
-                List<CatalogStore.Song> filtered=new ArrayList<>();
-                for(CatalogStore.Song song:result) if(singerMatches(song.singer,requestedQuery)) filtered.add(song);
-                result=filtered;
-            }
-            cacheMediaFor(result);
-            final List<CatalogStore.Song> loaded = result;
+            final boolean online=result.online;
+            final int sourceCount=result.rawCount;
+            final List<CatalogStore.Song> loaded=result.songs;
+            cacheMediaFor(loaded);
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed() || generation != queryGeneration || !page.equals(requestedScreen)) return;
                 boolean replaceCache = browseCached && online && requestedPage == 1;
@@ -2164,7 +2139,7 @@ public final class MainActivity extends Activity {
         }
         micState="正在准备二维码…";
         updateMic();
-        PhoneSongs songs=new PhoneSongs(localVideos.getIndex(), new PhoneSongs.Host() {
+        PhoneSongs songs=new PhoneSongs(songSearch,localVideos.getIndex(), new PhoneSongs.Host() {
             @Override public String add(CatalogStore.Song song) {
                 if (!activityStarted || !queueReady) return "电视暂未就绪";
                 if (isCurrent(song)) return "正在播放";

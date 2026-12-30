@@ -162,6 +162,18 @@ final class ArtistCatalog {
         return result.toString().replace("ü", "v");
     }
 
+    static List<Integer> browse(String query) {
+        if (!query.isEmpty()) return search(query);
+        List<Integer> results = new ArrayList<>(NAMES.length);
+        for (int i = 0; i < NAMES.length; i++) results.add(i);
+        return results;
+    }
+
+    static boolean contains(String name) {
+        for (String artist : NAMES) if (artist.equals(name)) return true;
+        return false;
+    }
+
     static List<Integer> search(String value) {
         List<Integer> results = new ArrayList<>();
         if (value == null) return results;

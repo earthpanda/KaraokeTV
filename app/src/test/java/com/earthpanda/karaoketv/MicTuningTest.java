@@ -9,8 +9,10 @@ public class MicTuningTest {
         return tuning.update(message.split(":", -1));
     }
 
-    @Test public void startsWithTrialLevelsAndRestoresAllFourSettings() {
-        assertEquals("100:35:20:1", MicTuning.restore(null).encode());
+    @Test public void startsWithRecommendedLevelsAndRestoresAllFourSettings() {
+        assertEquals("85:40:25:1", MicTuning.restore(null).encode());
+        assertEquals("100:35:20:1", MicTuning.restore("100:35:20:1").encode());
+        assertEquals("85:40:25:1", patch(MicTuning.restore("75:30:55:0"),"85:40:85:25:1").encode());
         MicTuning edited = patch(MicTuning.DEFAULT, "78:26:78:42:0");
         assertEquals("78:26:42:0", MicTuning.restore(edited.encode()).encode());
     }

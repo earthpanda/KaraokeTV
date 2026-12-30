@@ -14,6 +14,13 @@ public class BrowseOrderTest {
     private final BrowseOrder order = new BrowseOrder();
     private final List<CatalogStore.Song> rows = new ArrayList<>();
 
+    @Test public void sharedSearchUsesExactArtistsAndHandlesCollaborations() {
+        assertEquals(true,SongSearch.singerMatches("甲、乙 / 丙","乙"));
+        assertEquals(true,SongSearch.singerMatches("G.E.M.邓紫棋","邓紫棋"));
+        assertEquals(false,SongSearch.singerMatches("甲乙","甲"));
+        assertEquals(ArtistCatalog.search("周杰伦"),ArtistCatalog.search("zjl"));
+    }
+
     @Test public void exhaustsMarkedSongsAcrossPagesBeforeAppendingTheRest() {
         CatalogStore.Song a=song("a",false), b=song("b",true), c=song("c",false), d=song("d",true);
         order.append(rows,Arrays.asList(a,b),false);
