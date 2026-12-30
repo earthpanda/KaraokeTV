@@ -124,7 +124,9 @@ final class PhoneSongs {
                                         waiting.clear();
                                         waiting.putAll(visible);
                                     }
-                                    reply.accept(new JSONObject().put("rows",rows).put("total",snapshot.count).put("artistSearch",true)
+                                    // Keep the original feature flag for pages opened before an update.
+                                    reply.accept(new JSONObject().put("rows",rows).put("total",snapshot.count)
+                                            .put("songProtocol",1).put("queuePageSize",SIZE).put("artistSearch",true)
                                             .put("current",snapshot.current==null?null:describe(snapshot.current))
                                             .put("generation",snapshot.generation).put("state",snapshot.state).toString());
                                 } catch(Exception error) { reply.accept("{\"error\":\"已点列表读取失败\"}"); }
