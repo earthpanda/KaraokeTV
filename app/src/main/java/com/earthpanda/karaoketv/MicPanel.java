@@ -88,8 +88,8 @@ final class MicPanel extends FrameLayout {
                 : "此版本尚未接入配对服务，暂时无法扫码。电视点歌和播放不受影响。",22,TEXT,false,246,16,890,44);
         label(guide,"网络要求",24,BLUE,true,26,70,212,44);
         label(guide,"扫码和重连需要联网。手机与电视需在同一局域网，人声直接传到电视。",22,TEXT,false,246,70,890,44);
-        label(guide,"打不开？",24,BLUE,true,26,124,212,44);
-        label(guide,"请用系统浏览器打开并允许访问本地网络。若有证书警告，请停止连接。",22,TEXT,false,246,124,890,44);
+        label(guide,"人声增强",24,BLUE,true,26,124,212,44);
+        label(guide,"手机选「原声」由电视增强，可调下方混响。选「K 歌」使用手机音效。",22,TEXT,false,246,124,890,44);
     }
 
     void bind(Bitmap code, String state, MicRoster.Seat[] seats) {

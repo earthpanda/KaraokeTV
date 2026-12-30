@@ -17,6 +17,12 @@ final class MicTuning {
         return voice + ":" + mv + ":" + reverb + ":" + (singing ? "1" : "0");
     }
 
+    // Start with a dry uplink. A phone can explicitly opt into its own effects
+    // without changing the processing of a different microphone.
+    String forReceiver() {
+        return voice + ":" + mv + ":" + reverb + ":0";
+    }
+
     static MicTuning restore(String saved) {
         if (saved == null) return DEFAULT;
         try {

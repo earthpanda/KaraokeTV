@@ -29,6 +29,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import livekit.org.webrtc.AudioTrack;
+import livekit.org.webrtc.AudioTrackSink;
 import livekit.org.webrtc.DataChannel;
 import livekit.org.webrtc.IceCandidate;
 import livekit.org.webrtc.MediaConstraints;
@@ -56,6 +57,9 @@ final class MicSession {
     private MicRelay relay;
     private volatile boolean pairingOffline;
     private PeerConnectionFactory factory;
+    private JavaAudioDeviceModule device;
+    private final VoiceOutput output = new VoiceOutput(() -> execute(this::useNativePlayout));
+    private boolean nativePlayout;
     private LinkAddress address;
     private Bitmap qr;
     private final MicRoster roster = new MicRoster();
@@ -108,6 +112,7 @@ final class MicSession {
             try {
                 preferences = context.getSharedPreferences("mic_tuning", Context.MODE_PRIVATE);
                 tuning = MicTuning.restore(preferences.getString("defaults", null));
+                output.room = preferences.getInt("tv_room", 0);
                 address = MicNetwork.localAddress(context);
                 relay = new MicRelay(context.getString(R.string.mic_origin), this::request,
                         online -> execute(() -> updateRelay(online)));
@@ -219,6 +224,7 @@ final class MicSession {
         guests.clear();
         songs.close();
         if (factory != null) { factory.dispose(); factory = null; }
+        device = null;
         qr = null;
     }
 
@@ -253,7 +259,7 @@ final class MicSession {
                 }
             }
             if ("/ready".equals(path)) return calls.size() < MicRoster.CAPACITY
-                    ? tuning.encode() : null;
+                    ? tuning.forReceiver() : null;
             if ("/join".equals(path) || "/rejoin".equals(path)) {
                 Call prior = calls.get(client);
                 if (prior != null && !"/rejoin".equals(path)) return null;
@@ -268,6 +274,7 @@ final class MicSession {
                     call.lastAudio = prior.lastAudio;
                     call.volume = prior.volume;
                     call.muted = prior.muted;
+                    call.setPhoneEffects(prior.phoneEffects);
                     prior.dispose();
                 }
                 try {
@@ -300,7 +307,10 @@ final class MicSession {
         String[] levels = body.split(":", -1);
         boolean muted = "muted".equals(levels[0]);
         int voice = muted ? 0 : percent(levels[0]);
-        if (mix) saveEdits(levels);
+        if (mix) {
+            saveEdits(levels);
+            if (levels.length == 5 && !levels[4].isEmpty()) call.setPhoneEffects("1".equals(levels[4]));
+        }
         call.lastSeen = SystemClock.elapsedRealtime();
         call.hasLevel = true;
         call.muted = muted;
@@ -321,6 +331,23 @@ final class MicSession {
         return Math.max(0, Math.min(100, Integer.parseInt(value)));
     }
 
+    void setRoom(int value) {
+        output.room = Math.max(0, Math.min(value, 100));
+    }
+
+    // Called on the session worker. Never leave both outputs audible.
+    private void useNativePlayout() {
+        if (nativePlayout || closed || device == null) return;
+        nativePlayout = true;
+        output.disable();
+        for (Call call : calls.values()) {
+            call.detachInput();
+            if (call.track != null) call.track.setVolume(Math.max(0, call.gain));
+        }
+        device.setSpeakerMute(false);
+        Log.w("PhoneMic", "Using standard microphone playout");
+    }
+
     private void createFactory() {
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context)
                 .setEnableInternalTracer(false).createInitializationOptions());
@@ -328,6 +355,7 @@ final class MicSession {
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build();
         JavaAudioDeviceModule audio = JavaAudioDeviceModule.builder(context)
                 .setAudioAttributes(media).setUseLowLatency(true).setEnableVolumeLogger(false)
+                .setPlaybackSamplesReadyCallback(ignored -> output.playFrame())
                 .setAudioTrackErrorCallback(new JavaAudioDeviceModule.AudioTrackErrorCallback() {
                     private void failed() {
                         execute(() -> {
@@ -339,6 +367,8 @@ final class MicSession {
                     @Override public void onWebRtcAudioTrackError(String error) { failed(); }
                 }).createAudioDeviceModule();
         try {
+            device = audio;
+            audio.setSpeakerMute(!nativePlayout);
             PeerConnectionFactory.Options options = new PeerConnectionFactory.Options();
             options.disableNetworkMonitor = true;
             factory = PeerConnectionFactory.builder().setOptions(options).setAudioDeviceModule(audio).createPeerConnectionFactory();
@@ -400,6 +430,9 @@ final class MicSession {
         PeerConnection peer;
         DataChannel channel;
         AudioTrack track;
+        VoiceInput input;
+        AudioTrackSink sink;
+        boolean phoneEffects;
         boolean connected, muted, hasLevel, reconnecting;
         int volume;
 
@@ -428,6 +461,7 @@ final class MicSession {
                 if (receiver.track() instanceof AudioTrack) track = (AudioTrack) receiver.track();
             }
             if (orders == null && track == null) throw new IOException();
+            if (orders == null && !nativePlayout) attachInput();
             setGain(0);
             SdpResult answer = new SdpResult();
             peer.createAnswer(answer, new MediaConstraints());
@@ -474,13 +508,45 @@ final class MicSession {
             });
         }
 
+        private void attachInput() {
+            VoiceInput source = new VoiceInput();
+            source.setPhoneEffects(phoneEffects);
+            if (!output.add(source)) {
+                useNativePlayout();
+                return;
+            }
+            input = source;
+            sink = (pcm, bits, rate, channels, frames, time) -> {
+                if (!source.receive(pcm, bits, rate, channels, frames)) {
+                    execute(() -> { if (input == source) useNativePlayout(); });
+                }
+            };
+            try {
+                track.addSink(sink);
+            } catch (RuntimeException | LinkageError e) {
+                sink = null;
+                useNativePlayout();
+            }
+        }
+        private void detachInput() {
+            if (sink != null) track.removeSink(sink);
+            sink = null;
+            if (input != null) output.remove(input);
+            input = null;
+        }
+        private void setPhoneEffects(boolean enabled) {
+            phoneEffects = enabled;
+            if (input != null) input.setPhoneEffects(enabled);
+        }
+
         double gain=-1;
         double requestedGain() {
             return !muted && track!=null && connected && hasAudioOrStarting() ? volume/100.0 : 0;
         }
         void setGain(double next) {
             if (track==null || gain==next) return;
-            track.setVolume(next);
+            if (input != null) input.setLevel(next);
+            else track.setVolume(next);
             gain=next;
         }
         MicRoster.State state() {
@@ -497,6 +563,7 @@ final class MicSession {
             return (lastAudio > 0 && now - lastAudio < 6500) || (connected && now - connectedAt < 6500);
         }
         void dispose() {
+            detachInput();
             if (orders != null) orders.close();
             if (channel != null) {
                 channel.unregisterObserver();
@@ -519,6 +586,9 @@ final class MicSession {
                         long count = ((Number) packets).longValue();
                         if (count > received) lastAudio = SystemClock.elapsedRealtime();
                         received = count;
+                        if (input != null && count > 0 && gain > 0 &&
+                                SystemClock.elapsedRealtime() - connectedAt > 3500 &&
+                                (input.frames == 0 || output.ticks() == 0)) useNativePlayout();
                         status();
                     });
                 }

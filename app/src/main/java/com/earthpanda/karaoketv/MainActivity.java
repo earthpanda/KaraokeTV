@@ -2080,6 +2080,27 @@ public final class MainActivity extends Activity {
             else if (micCode != null) dialog.dismiss();
         }, this::confirmRemovePhone);
         add(card,expandedMics,0,0,1220,640);
+        android.content.SharedPreferences sound = getSharedPreferences("mic_tuning", MODE_PRIVATE);
+        TextView room = label(card, "", 23, WHITE, true, 130, 656, 255, 64);
+        room.setGravity(Gravity.CENTER);
+        java.util.function.IntConsumer changeRoom = delta -> {
+            int value = Math.max(0, Math.min(100, sound.getInt("tv_room", 0) + delta));
+            if (delta != 0) {
+                sound.edit().putInt("tv_room", value).apply();
+                if (micSession != null) micSession.setRoom(value);
+            }
+            room.setText(value == 0 ? "电视混响  关" : "电视混响  " + value + "%");
+        };
+        changeRoom.accept(0);
+        TextView less = button(card,"−","mic-room-less",34,656,94,64,0xff313743,30,
+                () -> changeRoom.accept(-5),null);
+        TextView more = button(card,"＋","mic-room-more",386,656,94,64,0xff313743,28,
+                () -> changeRoom.accept(5),null);
+        less.setGravity(Gravity.CENTER);
+        more.setGravity(Gravity.CENTER);
+        less.setContentDescription("降低电视混响");
+        more.setContentDescription("增加电视混响");
+        room.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         TextView done=button(card,"返回唱歌","mic-back",775,656,195,64,0xff405c68,22,dialog::dismiss,null);
         done.setGravity(Gravity.CENTER);
         micAction=button(card,"结束连接","mic-stop",990,656,195,64,0xff313743,22,()->{
