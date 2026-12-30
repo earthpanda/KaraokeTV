@@ -38,7 +38,6 @@ final class VocalProcessor {
         float amount = phoneEffects ? 0 : .55f * room / 100;
         double floor = phoneEffects ? .009 : .003;
         double range = phoneEffects ? .021 : .007;
-        double maxGain = phoneEffects ? 2.6 : 4.5;
         for (int i = 0; i < FRAMES; i += BLOCK) {
             float energy = 0;
             for (int j = i; j < i + BLOCK; j++) energy += samples[j] * samples[j];
@@ -46,7 +45,10 @@ final class VocalProcessor {
             power += (energy - power) * POWER;
             double rms = Math.sqrt(power);
             double t = Math.max(0, Math.min(1, (rms - floor) / range));
-            double target = Math.max(.85, Math.min(maxGain, Math.pow(.35 / Math.max(floor, rms), .78)));
+            double level = Math.max(floor, rms);
+            double target = phoneEffects
+                    ? Math.max(.85, Math.min(2.6, Math.pow(.35 / level, .78)))
+                    : dryGain(level);
             float wanted = energy < floor * floor ? 1 : (float) (1 + t * t * (3 - 2 * t) * (target - 1));
             float step = (wanted - gain) * (wanted < gain ? ATTACK : RELEASE) / BLOCK;
             for (int j = i; j < i + BLOCK; j++) {
@@ -66,6 +68,14 @@ final class VocalProcessor {
                 samples[j] = limit(direct + wet * tail);
             }
         }
+    }
+
+    private static double dryGain(double level) {
+        // Keep about 0.8 dB per input dB around normal voice levels. The fourth
+        // power bends the curve smoothly toward 0.45 RMS for loud sustained notes.
+        double ratio = level / .28;
+        double squared = ratio * ratio;
+        return Math.min(2.1, 1.75 * Math.pow(.18 / (level * (1 + squared * squared)), .20));
     }
 
     private static float limit(float sample) {

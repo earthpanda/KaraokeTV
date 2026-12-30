@@ -18,10 +18,11 @@ import java.util.function.Consumer;
 import com.earthpanda.karaoketv.CatalogStore.Song;
 import com.earthpanda.karaoketv.PhoneSearch.Page;
 
-/** The TV owns all playable identifiers. Guests can only add a result issued to them. */
+/** The TV owns all playable identifiers. Guests can only select results issued to them. */
 final class PhoneSongs {
     interface Host {
         String add(Song song);
+        String playChoice(Song song, int generation);
         String queueAction(Song song,String action,int generation);
         Snapshot read(int offset);
     }
@@ -75,15 +76,22 @@ final class PhoneSongs {
             };
             long now=SystemClock.elapsedRealtime();
             try {
-                if ("add".equals(op)) {
+                if ("add".equals(op) || "playChoice".equals(op)) {
                     if(now-lastAdd<400) throw new IllegalArgumentException();
                     lastAdd=now;
+                    boolean play="playChoice".equals(op);
+                    int split=play ? body.lastIndexOf(':') : -1;
+                    if (play && split<=0) throw new IllegalArgumentException();
+                    String token=play ? body.substring(0,split) : body;
+                    int generation=play ? Integer.parseInt(body.substring(split+1)) : 0;
                     Song local;
-                    synchronized(localChoices) { local=localChoices.get(body); }
-                    Song song=local!=null ? local : pages.choice(body);
+                    synchronized(localChoices) { local=localChoices.get(token); }
+                    Song song=local!=null ? local : pages.choice(token);
                     if(song==null) { reply.accept("{\"error\":\"请刷新列表后再点歌\"}"); return; }
                     ui.post(()->{
-                        if (!gone && !stopped) reply.accept("{\"result\":"+JSONObject.quote(host.add(song))+"}");
+                        if (gone || stopped) return;
+                        String result=play ? host.playChoice(song,generation) : host.add(song);
+                        reply.accept("{\"result\":"+JSONObject.quote(result)+"}");
                     });
                 } else if ("pin".equals(op) || "play".equals(op) || "remove".equals(op)) {
                     if(now-lastAdd<400) throw new IllegalArgumentException();
@@ -127,6 +135,7 @@ final class PhoneSongs {
                                     // Keep the original feature flag for pages opened before an update.
                                     reply.accept(new JSONObject().put("rows",rows).put("total",snapshot.count)
                                             .put("songProtocol",1).put("queuePageSize",SIZE).put("artistSearch",true)
+                                            .put("playChoice",true)
                                             .put("current",snapshot.current==null?null:describe(snapshot.current))
                                             .put("generation",snapshot.generation).put("state",snapshot.state).toString());
                                 } catch(Exception error) { reply.accept("{\"error\":\"已点列表读取失败\"}"); }

@@ -41,29 +41,51 @@ public class VoiceInputTest {
         return Math.sqrt(sum / x.length);
     }
 
-    @Test public void softVoiceAndNormalVoiceApproachEachOtherWithoutRaisingSilence() {
-        VoiceInput a = new VoiceInput(), b = new VoiceInput();
-        a.setLevel(1);
-        b.setLevel(1);
-        double low = rms(run(a, .105, 70, 0)), high = rms(run(b, .163, 70, 0));
-        assertTrue(low > .18 && high > low && 20 * Math.log10(high / low) < 1.2);
-        assertEquals(.16 * .001 / Math.sqrt(2), rms(run(a, .001, 70, 0)), .00001);
-        assertEquals(0, rms(run(a, 0, 1, 0)), 0);
+    @Test public void dryVoicePreservesDynamicsAndNormalLevelWithoutRaisingSilence() {
+        VoiceInput input = new VoiceInput();
+        input.setLevel(1);
+        double soft = rms(run(input, .10, 70, 0));
+        double normal = rms(run(input, .25, 70, 0));
+        // A 7.96 dB increase used to produce just 1.76 dB of output change.
+        assertEquals(-10.42, 20 * Math.log10(normal), .25);
+        double change = 20 * Math.log10(normal / soft);
+        assertTrue(change >= 6 && change <= 8);
+        assertEquals(.16 * .001 / Math.sqrt(2), rms(run(input, .001, 70, 0)), .00001);
+        assertEquals(0, rms(run(input, 0, 1, 0)), 0);
     }
 
-    @Test public void phoneEffectsMatchTheDryLevelWithoutAnotherReverb() {
+    @Test public void loudDryNotesRiseGraduallyAndStayBelowTheSoftClipper() {
+        VoiceInput input = new VoiceInput();
+        input.setLevel(1);
+        double previous = rms(run(input, .18, 70, 0));
+        double strong = rms(run(input, .45, 70, 0));
+        assertTrue(20 * Math.log10(strong / previous) > 4.5);
+        previous = strong;
+        for (double peak : new double[]{.55, .63, .75, .90}) {
+            float[] samples = run(input, peak, 70, 0);
+            double level = rms(samples);
+            assertTrue(level > previous);
+            for (float sample : samples) assertTrue(Math.abs(sample) < .65);
+            previous = level;
+        }
+    }
+
+    @Test public void phoneEffectsMatchNormalDryLevelWithoutAnotherReverb() {
         VoiceInput input = new VoiceInput();
         input.setLevel(.75);
-        double dry = rms(run(input, .15, 60, 0));
+        double dry = rms(run(input, .25, 60, 0));
         input.setPhoneEffects(true);
-        double wet = rms(run(input, .18, 60, 100));
+        double wet = rms(run(input, .30, 60, 100));
         assertTrue(Math.abs(20 * Math.log10(wet / dry)) < 1);
         assertEquals(0, rms(run(input, 0, 1, 100)), 0);
         assertEquals(.16 * .75 * .003 / Math.sqrt(2), rms(run(input, .003, 60, 100)), .00001);
         input.setPhoneEffects(false);
-        assertTrue(rms(run(input, .15, 60, 0)) > .15);
+        double softDry = rms(run(input, .15, 60, 0));
+        assertTrue(softDry > .15);
         input.setPhoneEffects(true);
         assertEquals(0, rms(run(input, 0, 1, 100)), 0);
+        double softWet = rms(run(input, .18, 60, 100));
+        assertTrue(softWet > softDry && 20 * Math.log10(softWet / softDry) < 3);
     }
 
     @Test public void gatePrecedesMakeupGainAndResetsOnMuteAndModeChange() {

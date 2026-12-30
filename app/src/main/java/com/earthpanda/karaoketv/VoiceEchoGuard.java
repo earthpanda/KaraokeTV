@@ -11,6 +11,7 @@ final class VoiceEchoGuard {
     private static final int LAST = 50 * FRAME;
     private static final int SIZE = LAST + WINDOW;
     private static final float STRONG_ENERGY = FRAME * .16f * .16f;
+    private static final float QUIET_POWER = .022f * .022f;
     private static final int STRONG_HOLD = 16; // 160 ms for a softer syllable after a loud vowel
 
     /** The output thread owns this reference. It contains only the post-limiter voice mix. */
@@ -39,6 +40,7 @@ final class VoiceEchoGuard {
     private int tick, matchedDelay;
     private int phraseFrames, strongFramesLeft;
     private float similarity, confidence;
+    private float lastPower;
     private float envelope = 1;
 
     void reset() {
@@ -46,6 +48,7 @@ final class VoiceEchoGuard {
         Arrays.fill(levels, 0);
         tick = matchedDelay = 0;
         phraseFrames = strongFramesLeft = 0;
+        lastPower = 0;
         envelope = 1;
     }
 
@@ -57,15 +60,20 @@ final class VoiceEchoGuard {
         if (strongFramesLeft > 0) strongFramesLeft--;
         if (++tick == levels.length) tick = 0;
         matchedDelay = 0;
+        lastPower = 0;
         envelope = 1;
     }
 
     void apply(float[] samples, Playback playback) {
         System.arraycopy(recent, FRAME, recent, 0, FRAME);
-        float energy = 0;
+        float energy = 0, inputPower = 0;
         for (int i = 0; i < FRAME; i++) {
             float x = 0;
-            for (int j = 0; j < STEP; j++) x += samples[i * STEP + j];
+            for (int j = 0; j < STEP; j++) {
+                float sample = samples[i * STEP + j];
+                x += sample;
+                inputPower += sample * sample;
+            }
             x /= STEP;
             recent[FRAME + i] = x;
             energy += x * x;
@@ -96,9 +104,16 @@ final class VoiceEchoGuard {
             reduction *= .14f;
         }
         float target = 1 - .90f * reduction;
+        float previousPower = lastPower;
+        lastPower = inputPower;
         if (target == 1 && envelope == 1) return;
-        // Ease out while the same phrase still matches. Release promptly for new input.
-        if (samePhrase && target > envelope) {
+        // When the vowel fades, its correlation can disappear before the noise
+        // does. Release by about 1 dB per frame on that quiet tail. Use full-band
+        // power so a new consonant or a rise after silence can still pass promptly.
+        if (target > envelope && inputPower > 0 && inputPower < samples.length * QUIET_POWER
+                && inputPower <= 2.5f * previousPower) {
+            target = Math.min(target, envelope * 1.12f);
+        } else if (samePhrase && target > envelope) {
             target = Math.min(target, envelope * 1.4f);
         }
         int ramp = phraseFrames > 3 && strongFramesLeft > 0 ? samples.length : 120;

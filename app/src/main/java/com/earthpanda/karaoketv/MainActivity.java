@@ -2169,6 +2169,12 @@ public final class MainActivity extends Activity {
                 addToQueue(song,true);
                 return "已点";
             }
+            @Override public String playChoice(CatalogStore.Song song,int generation) {
+                if (!activityStarted || !queueReady) return "电视暂未就绪";
+                if (mediaGeneration!=generation) return "当前歌曲已切换，请重新确认";
+                playSong(song);
+                return "已请求播放";
+            }
             @Override public String queueAction(CatalogStore.Song song,String action,int generation) {
                 if (!activityStarted || !queueReady) return "电视暂未就绪";
                 int position=queue.indexOf(song);
@@ -2188,11 +2194,7 @@ public final class MainActivity extends Activity {
                     if (drawer && !removeWaitingRow(drawerGrid,song,false)) redrawQueue("q-close");
                     return "已从待唱列表移除";
                 }
-                if ("play".equals(action)) {
-                    if (mediaGeneration!=generation) return "当前歌曲已切换，请重新确认";
-                    playSong(song);
-                    return "已请求播放";
-                }
+                if ("play".equals(action)) return playChoice(song,generation);
                 if (position==firstWaitingIndex()) return "已是下一首";
                 pinSong(song);
                 return "已排为下一首";

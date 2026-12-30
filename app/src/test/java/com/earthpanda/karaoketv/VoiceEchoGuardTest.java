@@ -119,6 +119,40 @@ public class VoiceEchoGuardTest {
         }
     }
 
+    @Test public void fadingVowelDoesNotBringUpBackgroundNoiseBetweenSyllables() {
+        for (boolean effects : new boolean[]{false, true}) {
+            VoiceInput mic = new VoiceInput();
+            mic.setPhoneEffects(effects);
+            mic.setLevel(1);
+            VoiceEchoGuard.Playback playback = new VoiceEchoGuard.Playback();
+            ByteBuffer input = ByteBuffer.allocate(FRAMES * 2).order(ByteOrder.nativeOrder());
+            float[] mix = new float[FRAMES];
+            short[] pcm = new short[FRAMES];
+            java.util.Random noise = new java.util.Random(139);
+            double previous = 0;
+            // The vowel fades over 120 ms. Only low, steady noise remains until
+            // the microphone closes. There is no loudspeaker leakage in this case.
+            for (int frame = 0; frame < 94; frame++) {
+                input.clear();
+                for (int i = 0; i < FRAMES; i++) {
+                    double t = (frame * FRAMES + i) / 48000.0;
+                    double p = 2 * Math.PI * 179 * t;
+                    double x = Math.min(1, Math.max(0, (.82 - t) / .12));
+                    double vowel = Math.sin(p) + .5 * Math.sin(2 * p) + .3 * Math.sin(3 * p);
+                    double sample = .24 * x * x * (3 - 2 * x) * vowel + .034 * (noise.nextDouble() - .5);
+                    input.putShort((short) Math.round(32767 * sample));
+                }
+                input.flip();
+                double energy = outputEnergy(mic, playback, input, mix, pcm);
+                playback.append(pcm);
+                if (frame >= 70) {
+                    assertTrue("tail rose over 6 dB at frame " + frame, energy < 4 * previous);
+                }
+                previous = energy;
+            }
+        }
+    }
+
     private static double outputEnergy(VoiceInput mic, VoiceEchoGuard.Playback ref,
                                        ByteBuffer input, float[] mix, short[] pcm) {
         Arrays.fill(mix, 0);
