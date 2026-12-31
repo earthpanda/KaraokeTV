@@ -19,6 +19,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -238,6 +239,11 @@ public final class MainActivity extends Activity {
         root.setFocusableInTouchMode(true);
         root.getViewTreeObserver().addOnGlobalFocusChangeListener((oldFocus, newFocus) -> {
             if (pendingCursor != null && !pendingCursor.grid.hasFocus()) pendingCursor.cancel();
+            boolean inSidebar = isSidebarItem(newFocus);
+            if (inSidebar != isSidebarItem(oldFocus)) {
+                View current = root.findViewWithTag("nav-" + (page.equals("artist") ? artistOrigin : page));
+                if (current != null) current.setActivated(!inSidebar);
+            }
             if (newFocus == root || newFocus == null) scheduleFocusRecovery();
         });
         catalog = new CatalogStore(this);
@@ -1286,7 +1292,7 @@ public final class MainActivity extends Activity {
             int y = i == nav.length-1 ? 952 : 170 + i * 82;
             boolean active = page.equals(target) || (page.equals("artist") && target.equals(artistOrigin));
             TextView navButton = button(root, nav[i][1], "nav-" + target, 27, y, 228, 65,
-                    active ? 0xff262f36 : 0xff101016, 23, () -> {
+                    0xff101016, 23, () -> {
                         if (page.equals("artist") || page.equals("detail")) showReturnHint();
                         else navigate(target);
                     }, wanted);
@@ -1295,9 +1301,15 @@ public final class MainActivity extends Activity {
             icon.setBounds(0, 0, pt(27), pt(27));
             navButton.setCompoundDrawables(icon, null, null, null);
             navButton.setCompoundDrawablePadding(pt(15)); navButton.setCompoundDrawableTintList(navColors);
-            navButton.setTextColor(navColors); navButton.setActivated(active); navButton.setContentDescription(nav[i][1]);
-            navButton.setOnFocusChangeListener((v, focus) ->
-                    navButton.setBackground(outlined(focus ? FOCUS_SURFACE : active ? 0xff262f36 : 0xff101016, 10, focus)));
+            navButton.setTextColor(navColors);
+            navButton.setContentDescription(nav[i][1]);
+            navButton.setOnFocusChangeListener(null);
+            StateListDrawable background = new StateListDrawable();
+            background.addState(new int[]{android.R.attr.state_focused}, outlined(FOCUS_SURFACE, 10, true));
+            background.addState(new int[]{android.R.attr.state_activated}, shape(0xff262f36, 10));
+            background.addState(new int[]{}, shape(0xff101016, 10));
+            navButton.setBackground(background);
+            navButton.setActivated(active && !isSidebarItem(root.findFocus()));
             navButton.setOnKeyListener((v, key, event) -> {
                 if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
                 if (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN) {
@@ -3243,11 +3255,13 @@ public final class MainActivity extends Activity {
         localVideos.refresh();
     }
     private void toast(String message) { Toast.makeText(this,message,Toast.LENGTH_SHORT).show(); }
+    private static boolean isSidebarItem(View view) {
+        Object tag = view == null ? null : view.getTag();
+        return tag instanceof String && ((String) tag).startsWith("nav-");
+    }
     private String focusedSidebarTarget() {
         View focus = root == null ? null : root.findFocus();
-        Object tag = focus == null ? null : focus.getTag();
-        if (!(tag instanceof String) || !((String) tag).startsWith("nav-")) return null;
-        return ((String) tag).substring(4);
+        return isSidebarItem(focus) ? ((String) focus.getTag()).substring(4) : null;
     }
     private void cancelSidebarTab() {
         if (pendingSidebarTab != null) { uiHandler.removeCallbacks(pendingSidebarTab); pendingSidebarTab = null; }
