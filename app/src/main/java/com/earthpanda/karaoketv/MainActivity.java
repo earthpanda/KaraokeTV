@@ -1,7 +1,6 @@
 package com.earthpanda.karaoketv;
 
 import android.app.Activity;
-import com.example.appupdater.DiscoveryCard;
 import com.example.appupdater.DiscoveryPanel;
 import com.example.appupdater.DiscoverySession;
 import com.example.appupdater.DiscoveryStyle;
@@ -968,7 +967,7 @@ public final class MainActivity extends Activity {
 
         void bind(int position) {
             index = position;
-            setContentDescription(ArtistCatalog.NAMES[position] + "，查看歌曲");
+            setContentDescription(ArtistCatalog.NAMES[position] + "，查看歌曲，长按查看图片署名");
             setPortrait(artistImages.get(PORTRAITS[position]));
             if (portraitShader != null) return;
             imageIo.execute(() -> {
@@ -1017,6 +1016,10 @@ public final class MainActivity extends Activity {
                 card.setOnClickListener(v->{
                     int position=getBindingAdapterPosition();if(position==RecyclerView.NO_POSITION)return;
                     selectedArtist=position;artistOrigin="recommend";page="artist";startBrowse(ArtistCatalog.NAMES[position],"artist-list");
+                });
+                card.setOnLongClickListener(v -> {
+                    showArtistCredits();
+                    return true;
                 });
             }
         }
@@ -1245,9 +1248,8 @@ public final class MainActivity extends Activity {
                             () -> {
                                 View item = root.findViewWithTag("nav-discover");
                                 if (item != null) item.requestFocus();
-                            }, new DiscoveryStyle(FOCUS_ACCENT, WHITE, MUTED, 0xff20212b, FOCUS_SURFACE,
-                                    COVER_IMAGE, COVER_RADIUS, COVER_COLUMNS, Typeface.DEFAULT,
-                                    new DiscoveryCard(COVER_WIDTH, COVER_HEIGHT, COVER_GAP, this::drawCoverCard)));
+                            }, new DiscoveryStyle(0xffa8dafa, WHITE, MUTED, 0xff20212b, FOCUS_SURFACE,
+                                    COVER_IMAGE, Math.round(COVER_IMAGE * 0.23f), 5, Typeface.DEFAULT));
                     add(root, discoveryPanel, 335, 0, 1524, 1080);
                     break;
                 case "settings": settings(wanted); break;
@@ -1351,7 +1353,7 @@ public final class MainActivity extends Activity {
             case "local": localVideos.focus(); return;
             case "my": if (focusSongGrid(favoriteGrid)) return; break;
             case "discover": if (discoveryPanel != null) discoveryPanel.enter(); return;
-            case "settings": target = root.findViewWithTag("setting-0"); break;
+            case "settings": target = root.findViewWithTag("setting-update"); break;
             case "home":
                 target = root.findViewWithTag("home-search");
                 if (target == null) target = root.findViewWithTag("home-video");
@@ -2162,23 +2164,17 @@ public final class MainActivity extends Activity {
         }
     }
     private void settings(String wanted) {
-        heading("设置", "声音、播放和曲库");
-        String[] rows={micConfigured() ? "手机麦克风        扫码连接" : "手机麦克风        暂未开放",
-                "播放设置        原唱 / 伴唱", "关于", "图片署名", "检查更新        当前版本 " + BuildConfig.VERSION_NAME};
-        for (int i=0; i<rows.length; i++) {
-            final int index = i;
-            button(root, rows[i], "setting-"+i, 310, 245+i*105, 1550, 88,
-                0xff25242e, 22, i==0?this::showMic:i==3?this::showArtistCredits:i==4?updates::checkNow:() -> toast("暂不可用"), wanted)
-                .setOnKeyListener((v,key,event) -> {
-                    if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
-                    if (key == KeyEvent.KEYCODE_DPAD_LEFT) return root.findViewWithTag("nav-settings").requestFocus();
-                    if (key == KeyEvent.KEYCODE_DPAD_RIGHT) return true;
-                    if (key != KeyEvent.KEYCODE_DPAD_UP && key != KeyEvent.KEYCODE_DPAD_DOWN) return false;
-                    int next = index + (key == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1);
-                    if (next >= 0 && next < rows.length) root.findViewWithTag("setting-"+next).requestFocus();
-                    return true;
-                });
-        }
+        heading("设置", "当前版本 " + BuildConfig.VERSION_NAME);
+        TextView update = button(root, "检查更新", "setting-update", 310, 245, 1524, 88,
+                0xff25242e, 23, updates::checkNow, wanted);
+        update.setOnKeyListener((v, key, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+            if (key == KeyEvent.KEYCODE_DPAD_LEFT) return root.findViewWithTag("nav-settings").requestFocus();
+            return key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN
+                    || key == KeyEvent.KEYCODE_DPAD_RIGHT;
+        });
+        label(root, "声明", 23, WHITE, true, 310, 385, 1524, 38);
+        label(root, "本项目仅供学习交流使用。", 21, MUTED, false, 310, 431, 1524, 36);
     }
 
     private String micLabel() {
