@@ -122,9 +122,10 @@ public final class MainActivity extends Activity {
     private boolean browseIsSearchData = false;
     private final ArrayList<CatalogStore.Song> browseSongs = new ArrayList<>();
     private static final int PAGE_SIZE = SongSearch.SIZE;
+    private static final int MAX_BROWSE_PAGES = 100;
     private final BrowseOrder browseOrder = new BrowseOrder();
     private int browseNextPage = 1;
-    private boolean browseCached, browseContinue;
+    private boolean browseCached, browseNeedsNextPage;
     private boolean browseLoading = false, browseHasMore = true;
     private String browseMessage = "";
     private String browseQuery = "";
@@ -1426,7 +1427,7 @@ public final class MainActivity extends Activity {
         if (pageable) { browseGrid = grid; browseAdapter = adapter; }
         grid.addOnScrollListener(new RecyclerView.OnScrollListener() {
             @Override public void onScrolled(@NonNull RecyclerView view, int dx, int dy) {
-                if (!pageable || dy <= 0 || browseLoading || !browseHasMore) return;
+                if (!pageable || view != browseGrid || dy <= 0 || browseLoading || !browseHasMore) return;
                 int last = -1;
                 for (int i = 0; i < view.getChildCount(); i++) last = Math.max(last, view.getChildAdapterPosition(view.getChildAt(i)));
                 if (last >= songs.size() - 4) loadBrowsePage();
@@ -1518,7 +1519,7 @@ public final class MainActivity extends Activity {
     private void resetBrowseResults() {
         browseSongs.clear();
         browseOrder.clear();
-        browseCached = browseContinue = browseLoading = browseHasMore = false;
+        browseCached = browseNeedsNextPage = browseLoading = browseHasMore = false;
         browseNextPage = 1;
     }
     private void startBrowse(String value, String wanted) {
@@ -1534,13 +1535,12 @@ public final class MainActivity extends Activity {
         else render(wanted);
         if (!(page.equals("search") && browseQuery.isEmpty())) loadBrowsePage();
     }
-    private void loadBrowsePage() { loadBrowsePage(2); }
-    private void loadBrowsePage(int extraPages) {
+    private void loadBrowsePage() {
         if (browseLoading || !browseHasMore) return;
         final int generation = queryGeneration, requestedPage = browseNextPage;
         final String requestedQuery = browseQuery, requestedScreen = page;
         final int rankId = requestedScreen.equals("recommend") ? ChartTab.ALL[recommendIndex].id : 0;
-        browseContinue = false;
+        browseNeedsNextPage = false;
         browseLoading = true; browseMessage = ""; updateBrowseStatus();
         io.execute(() -> {
             if (generation != queryGeneration) return;
@@ -1558,8 +1558,9 @@ public final class MainActivity extends Activity {
                     browseOrder.clear();
                 }
                 int oldSize = browseSongs.size();
+                boolean limited = online && sourceCount >= PAGE_SIZE && requestedPage >= MAX_BROWSE_PAGES;
                 if (online) {
-                    browseOrder.append(browseSongs, loaded, sourceCount < PAGE_SIZE);
+                    browseOrder.append(browseSongs, loaded, sourceCount < PAGE_SIZE || limited);
                 } else if (requestedPage == 1 && oldSize == 0) {
                     // An offline snapshot is separate from the live pagination cursor.
                     new BrowseOrder().append(browseSongs, loaded, true);
@@ -1568,28 +1569,27 @@ public final class MainActivity extends Activity {
                 browseLoading = false;
                 if (online) browseNextPage = requestedPage + 1;
                 browseCached = !online && requestedPage == 1 && !browseSongs.isEmpty();
-                browseHasMore = online && sourceCount >= PAGE_SIZE;
+                browseHasMore = online && sourceCount >= PAGE_SIZE && !limited;
                 int firstScreen = (browsePanelHeight + 107) / 108;
-                boolean shortPage = browseHasMore && (added == 0 || browseSongs.size() < firstScreen);
-                browseContinue = shortPage && extraPages == 0;
-                if (browseContinue) browseHasMore = false;
+                browseNeedsNextPage = browseHasMore && (added <= 0 || browseSongs.size() < firstScreen);
                 if (!online) browseMessage = browseSongs.isEmpty() ? "加载失败，请重试" : "网络不可用，可重试";
-                else if (browseContinue) browseMessage = "继续查找带 MV 的歌曲";
-                else browseMessage = browseSongs.isEmpty() && !shortPage ? "没有找到歌曲" : "";
+                else if (limited) browseMessage = "结果较多，请缩小搜索范围";
+                else browseMessage = browseSongs.isEmpty() && !browseHasMore ? "没有找到歌曲" : "";
                 if (browseAdapter != null) {
                     if (replaceCache) browseAdapter.notifyDataSetChanged();
                     else if (added > 0) browseAdapter.notifyItemRangeInserted(oldSize, added);
                 }
-                updateBrowseStatus();
-                if (requestedScreen.equals("artist") && oldSize==0 && browseGrid!=null) {
+                if (browseNeedsNextPage && activityStarted) loadBrowsePage();
+                else updateBrowseStatus();
+                if (requestedScreen.equals("artist") && oldSize==0 && browseGrid!=null
+                        && (!browseSongs.isEmpty() || !browseHasMore)) {
                     VerticalGridView grid=browseGrid;
                     grid.post(() -> {
                         if (grid==browseGrid && page.equals("artist") && !drawer && micDialog==null && !grid.hasFocus())
                             focusPageContent();
                     });
                 }
-                if (shortPage && extraPages > 0) loadBrowsePage(extraPages - 1);
-                else if (rankId != 0 && enterChartWhenReady) {
+                if (rankId != 0 && enterChartWhenReady && (!browseSongs.isEmpty() || !browseHasMore)) {
                     enterChartWhenReady = false;
                     HorizontalGridView tabs = recommendTabs;
                     tabs.post(() -> {
@@ -1613,10 +1613,8 @@ public final class MainActivity extends Activity {
             if (params.topMargin != top) { params.topMargin = top; browseStatusView.setLayoutParams(params); }
         }
         if (browseRetry != null) {
-            boolean actionable = failed || browseContinue;
-            browseRetry.setText(browseContinue ? "继续加载" : "↻ 重试");
-            browseRetry.setVisibility(actionable ? View.VISIBLE : View.INVISIBLE);
-            browseRetry.setFocusable(actionable); browseRetry.setFocusableInTouchMode(actionable); browseRetry.setClickable(actionable);
+            browseRetry.setVisibility(failed ? View.VISIBLE : View.INVISIBLE);
+            browseRetry.setFocusable(failed); browseRetry.setFocusableInTouchMode(failed); browseRetry.setClickable(failed);
             FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) browseRetry.getLayoutParams();
             int top = pt(bottomNotice ? browsePanelHeight - 50 : 0);
             if (params.topMargin != top) { params.topMargin = top; browseRetry.setLayoutParams(params); }
@@ -1924,6 +1922,7 @@ public final class MainActivity extends Activity {
         if (pendingSearchInput!=null) { uiHandler.removeCallbacks(pendingSearchInput); pendingSearchInput=null; }
         hideKeyboard(); queryGeneration++;
         if (browseLoading && browseSongs.isEmpty()) browseIsSearchData = false;
+        if (browseLoading && browseIsSearchData) browseNeedsNextPage = true;
         if (loadingArtists) searchArtistQuery = "";
         browseLoading = loadingArtists = waitingForSearch = false;
         if (browseIsSearchData && !browseSongs.isEmpty() && browseHasMore) browseMessage="";
@@ -1938,8 +1937,10 @@ public final class MainActivity extends Activity {
         String current=query.trim();
         boolean ready=artists ? current.equals(searchArtistQuery)
                 : browseIsSearchData && current.equals(browseQuery);
-        if (current.isEmpty() || ready) drawSearchResults("");
-        else requestSearch("");
+        if (current.isEmpty() || ready) {
+            drawSearchResults("");
+            if (!artists && browseNeedsNextPage) loadBrowsePage();
+        } else requestSearch("");
     }
     private void drawSearchResults(String wanted) {
         if(searchResults==null)return;
@@ -3305,6 +3306,7 @@ public final class MainActivity extends Activity {
         keepScreenOnForPlayback(localPlayer.isPlaying() || localPlayer.isPreparing());
         if (homeMics != null && micSession == null && !pairingStopped) startMic();
         if (waitingForSearch && pendingSearchInput == null && page.equals("search")) requestSearch("");
+        else if (browseGrid != null && browseNeedsNextPage) loadBrowsePage();
     }
     @Override protected void onStop() {
         activityStarted=false;
