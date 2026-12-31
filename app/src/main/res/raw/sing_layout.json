@@ -1,0 +1,318 @@
+{
+  "protocolMajor": 1,
+  "snapshotId": "sing-1",
+  "template": "layout",
+  "privacy": "public",
+  "ttlSeconds": 300,
+  "title": "点歌",
+  "background": "android.resource://com.earthpanda.karaoketv/drawable/sing_sky",
+  "items": [],
+  "layout": {
+    "level": 1,
+    "initialFocus": "sing",
+    "root": {
+      "type": "column",
+      "gap": 20,
+      "children": [
+        {
+          "type": "row",
+          "width": "fill",
+          "weight": 43.4,
+          "gap": 18.67,
+          "children": [
+            {
+              "type": "box",
+              "height": "fill",
+              "weight": 1,
+              "id": "sing",
+              "label": "唱一唱，进入后扫码点歌、开麦",
+              "action": {"activity":"com.earthpanda.karaoketv/.MainActivity","actionId":"sing"},
+              "focus": {"scale":1.017,"ring":"#FFFFFF"},
+              "radius": 24,
+              "background": "#49213C",
+              "children": [
+                {"type":"image","src":"android.resource://com.earthpanda.karaoketv/drawable/sing_vocal","width":"fill","height":"fill"},
+                {"type":"box","width":"fill","height":"fill","background":{"colors":["#C91F061E","#33270422","#00270422"],"angle":0}},
+                {
+                  "type": "column",
+                  "margin": [34.67,0,0,0],
+                  "alignY": "center",
+                  "children": [
+                    {
+                      "type": "row",
+                      "gap": 8,
+                      "children": [
+                        {
+                          "type": "image",
+                          "src": "android.resource://com.earthpanda.karaoketv/drawable/sing_wave",
+                          "width": 26,
+                          "height": 26,
+                          "alpha": true,
+                          "alignY": "center"
+                        },
+                        {"type":"text","text":"唱点","size":20,"fontWeight":"bold","shadow":false,"alignY":"center","letterSpacing":0.06}
+                      ]
+                    },
+                    {"type":"text","text":"唱一唱","size":57.33,"fontWeight":"bold","shadow":false,"letterSpacing":0.035,"margin":[0,17.33,0,7.33]},
+                    {"type":"text","text":"进入后扫码点歌、开麦","size":16.67,"fontWeight":"regular","shadow":true,"color":"#FFEAF2"},
+                    {
+                      "type": "text",
+                      "text": "进入唱点  〉",
+                      "size": 17.33,
+                      "fontWeight": "bold",
+                      "shadow": false,
+                      "padding": [20,10,12,10],
+                      "margin": [0,28,0,0],
+                      "radius": 25.33,
+                      "background": {"colors":["#FF4777","#FA5B67"],"angle":0}
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "column",
+              "height": "fill",
+              "weight": 1,
+              "padding": [20,18,20,20.67],
+              "gap": 14.67,
+              "radius": 24,
+              "border": {"color":"#26FFFFFF","width":1},
+              "background": {"colors":["#1AFFFFFF","#15A5B2FF"],"angle":315},
+              "children": [
+                {
+                  "type": "row",
+                  "width": "fill",
+                  "height": 36.67,
+                  "children": [
+                    {"type":"text","text":"歌手点歌","size":22.67,"fontWeight":"bold","shadow":false,"weight":1,"alignY":"center"},
+                    {
+                      "type": "text",
+                      "text": "全部歌手  〉",
+                      "size": 16,
+                      "fontWeight": "regular",
+                      "shadow": false,
+                      "alignY": "center",
+                      "id": "artists",
+                      "label": "全部歌手",
+                      "action": {"activity":"com.earthpanda.karaoketv/.MainActivity","actionId":"artists"},
+                      "focus": {"scale":1.03,"ring":"#FFFFFF"},
+                      "padding": [12,6.67,3.33,6.67],
+                      "radius": 18,
+                      "color": "#EBE9FF",
+                      "background": "#18FFFFFF"
+                    }
+                  ]
+                },
+                {
+                  "type": "row",
+                  "weight": 1,
+                  "width": "fill",
+                  "gap": 14.67,
+                  "children": [
+                    {
+                      "type": "box",
+                      "height": "fill",
+                      "weight": 1,
+                      "id": "wang-fei",
+                      "label": "王菲的歌曲",
+                      "action": {"activity":"com.earthpanda.karaoketv/.MainActivity","actionId":"wang-fei"},
+                      "focus": {"scale":1.045,"ring":"#FFFFFF"},
+                      "background": "#52385D",
+                      "radius": 15.33,
+                      "children": [
+                        {"type":"image","src":"android.resource://com.earthpanda.karaoketv/drawable/artist_09","width":"fill","height":"fill"},
+                        {
+                          "type": "box",
+                          "width": "fill",
+                          "height": 103.33,
+                          "background": {"colors":["#ED090616","#680E0C23","#000E0C23"],"angle":90},
+                          "alignY": "bottom"
+                        },
+                        {
+                          "type": "text",
+                          "text": "王菲",
+                          "size": 18.67,
+                          "fontWeight": "bold",
+                          "shadow": true,
+                          "alignY": "bottom",
+                          "alignX": "center",
+                          "margin": [0,0,0,15.33]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "box",
+                      "height": "fill",
+                      "weight": 1,
+                      "id": "zhang-xueyou",
+                      "label": "张学友的歌曲",
+                      "action": {"activity":"com.earthpanda.karaoketv/.MainActivity","actionId":"zhang-xueyou"},
+                      "focus": {"scale":1.045,"ring":"#FFFFFF"},
+                      "background": "#52385D",
+                      "radius": 15.33,
+                      "children": [
+                        {"type":"image","src":"android.resource://com.earthpanda.karaoketv/drawable/artist_10","width":"fill","height":"fill"},
+                        {
+                          "type": "box",
+                          "width": "fill",
+                          "height": 103.33,
+                          "background": {"colors":["#ED090616","#680E0C23","#000E0C23"],"angle":90},
+                          "alignY": "bottom"
+                        },
+                        {
+                          "type": "text",
+                          "text": "张学友",
+                          "size": 18.67,
+                          "fontWeight": "bold",
+                          "shadow": true,
+                          "alignY": "bottom",
+                          "alignX": "center",
+                          "margin": [0,0,0,15.33]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "box",
+                      "height": "fill",
+                      "weight": 1,
+                      "id": "zhang-huimei",
+                      "label": "张惠妹的歌曲",
+                      "action": {"activity":"com.earthpanda.karaoketv/.MainActivity","actionId":"zhang-huimei"},
+                      "focus": {"scale":1.045,"ring":"#FFFFFF"},
+                      "background": "#52385D",
+                      "radius": 15.33,
+                      "children": [
+                        {"type":"image","src":"android.resource://com.earthpanda.karaoketv/drawable/artist_12","width":"fill","height":"fill"},
+                        {
+                          "type": "box",
+                          "width": "fill",
+                          "height": 103.33,
+                          "background": {"colors":["#ED090616","#680E0C23","#000E0C23"],"angle":90},
+                          "alignY": "bottom"
+                        },
+                        {
+                          "type": "text",
+                          "text": "张惠妹",
+                          "size": 18.67,
+                          "fontWeight": "bold",
+                          "shadow": true,
+                          "alignY": "bottom",
+                          "alignX": "center",
+                          "margin": [0,0,0,15.33]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "box",
+                      "height": "fill",
+                      "weight": 1,
+                      "id": "xue-zhiqian",
+                      "label": "薛之谦的歌曲",
+                      "action": {"activity":"com.earthpanda.karaoketv/.MainActivity","actionId":"xue-zhiqian"},
+                      "focus": {"scale":1.045,"ring":"#FFFFFF"},
+                      "background": "#52385D",
+                      "radius": 15.33,
+                      "children": [
+                        {"type":"image","src":"android.resource://com.earthpanda.karaoketv/drawable/artist_04","width":"fill","height":"fill"},
+                        {
+                          "type": "box",
+                          "width": "fill",
+                          "height": 103.33,
+                          "background": {"colors":["#ED090616","#680E0C23","#000E0C23"],"angle":90},
+                          "alignY": "bottom"
+                        },
+                        {
+                          "type": "text",
+                          "text": "薛之谦",
+                          "size": 18.67,
+                          "fontWeight": "bold",
+                          "shadow": true,
+                          "alignY": "bottom",
+                          "alignX": "center",
+                          "margin": [0,0,0,15.33]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "row",
+          "width": "fill",
+          "weight": 18.7,
+          "gap": 18.67,
+          "children": [
+            {
+              "type": "box",
+              "height": "fill",
+              "weight": 1,
+              "id": "search",
+              "label": "搜索点歌",
+              "action": {"activity":"com.earthpanda.karaoketv/.MainActivity","actionId":"search"},
+              "focus": {"scale":1.03,"ring":"#FFFFFF"},
+              "radius": 18.67,
+              "background": "#132A70",
+              "children": [
+                {"type":"image","src":"android.resource://com.earthpanda.karaoketv/drawable/sing_search","width":"fill","height":"fill"},
+                {"type":"box","width":"fill","height":"fill","background":{"colors":["#5007051C","#16100C25","#00100C25"],"angle":0}},
+                {"type":"text","text":"搜索点歌","size":22,"fontWeight":"bold","shadow":true,"alignY":"center","margin":[20,0,0,0]}
+              ]
+            },
+            {
+              "type": "box",
+              "height": "fill",
+              "weight": 1,
+              "id": "hot",
+              "label": "热门歌曲",
+              "action": {"activity":"com.earthpanda.karaoketv/.MainActivity","actionId":"hot"},
+              "focus": {"scale":1.03,"ring":"#FFFFFF"},
+              "radius": 18.67,
+              "background": "#92283D",
+              "children": [
+                {"type":"image","src":"android.resource://com.earthpanda.karaoketv/drawable/sing_hot","width":"fill","height":"fill"},
+                {"type":"box","width":"fill","height":"fill","background":{"colors":["#5007051C","#16100C25","#00100C25"],"angle":0}},
+                {"type":"text","text":"热门歌曲","size":22,"fontWeight":"bold","shadow":true,"alignY":"center","margin":[20,0,0,0]}
+              ]
+            },
+            {
+              "type": "box",
+              "height": "fill",
+              "weight": 1,
+              "id": "canto",
+              "label": "粤语金曲",
+              "action": {"activity":"com.earthpanda.karaoketv/.MainActivity","actionId":"canto"},
+              "focus": {"scale":1.03,"ring":"#FFFFFF"},
+              "radius": 18.67,
+              "background": "#115457",
+              "children": [
+                {"type":"image","src":"android.resource://com.earthpanda.karaoketv/drawable/sing_canto","width":"fill","height":"fill"},
+                {"type":"box","width":"fill","height":"fill","background":{"colors":["#5007051C","#16100C25","#00100C25"],"angle":0}},
+                {"type":"text","text":"粤语金曲","size":22,"fontWeight":"bold","shadow":true,"alignY":"center","margin":[20,0,0,0]}
+              ]
+            },
+            {
+              "type": "box",
+              "height": "fill",
+              "weight": 1,
+              "id": "folk",
+              "label": "精选民谣",
+              "action": {"activity":"com.earthpanda.karaoketv/.MainActivity","actionId":"folk"},
+              "focus": {"scale":1.03,"ring":"#FFFFFF"},
+              "radius": 18.67,
+              "background": "#88391A",
+              "children": [
+                {"type":"image","src":"android.resource://com.earthpanda.karaoketv/drawable/sing_folk","width":"fill","height":"fill"},
+                {"type":"box","width":"fill","height":"fill","background":{"colors":["#A6270E08","#3534150C","#00100C25"],"angle":0}},
+                {"type":"text","text":"精选民谣","size":22,"fontWeight":"bold","shadow":true,"alignY":"center","margin":[20,0,0,0]}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

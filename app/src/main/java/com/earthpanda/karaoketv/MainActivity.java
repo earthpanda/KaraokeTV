@@ -113,6 +113,8 @@ public final class MainActivity extends Activity {
     private float scale = 1f;
     private int insetX, insetY;
     private String page = "home", previous = "home", query = "";
+    private SingEntry directEntry;
+    private boolean initialPageReady;
     private CatalogStore.Song current;
     private CatalogStore.Song pendingVideoSong, playingSong;
     private CatalogStore.Song pendingLyricsSong;
@@ -254,9 +256,57 @@ public final class MainActivity extends Activity {
         restoreQueue();
         restoreFavorites();
         root.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
             updateScale();
-            render("nav-home");
+            initialPageReady = true;
+            if (!openEntry(getIntent())) render("nav-home");
         });
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (initialPageReady) openEntry(intent);
+    }
+
+    private boolean openEntry(Intent intent) {
+        if (!Intent.ACTION_VIEW.equals(intent.getAction())) return false;
+        SingEntry entry = SingEntry.find(intent.getStringExtra(SingEntry.EXTRA));
+        if (entry == null) return false;
+        int artist = entry.artist == null ? -1 : java.util.Arrays.asList(ArtistCatalog.NAMES).indexOf(entry.artist);
+        if (entry.artist != null && artist < 0) return false;
+        directEntry = entry;
+        if (micDialog != null) micDialog.dismiss();
+        if (searchInput != null) hideKeyboard();
+        if (pendingSearchInput != null) uiHandler.removeCallbacks(pendingSearchInput);
+        pendingSearchInput = null;
+        waitingForSearch = false;
+        queryGeneration++;
+        mediaGeneration++;
+        resolvingSongKey = null;
+        drawer = false;
+        page = entry.page;
+        // Rebuild the destination even when a previous tab is still attached.
+        recommendPanel = null;
+        if (entry.artist != null) {
+            selectedArtist = artist;
+            artistOrigin = "recommend";
+            recommendIndex = SingEntry.ARTISTS.tab;
+            startBrowse(entry.artist, "artist-list");
+        } else if (entry.tab >= 0) {
+            recommendIndex = entry.tab;
+            navigate(page);
+            if (artistGrid != null) artistGrid.requestFocus();
+            else if (recommendTabs != null) recommendTabs.requestFocus();
+        } else if (entry == SingEntry.SEARCH) {
+            query = "";
+            searchArtistsMode = false;
+            navigate(page);
+            searchInput.requestFocus();
+        } else {
+            render("nav-home");
+        }
+        return true;
     }
 
     /** 后台线程调用：把列表歌曲的媒体结果读入内存缓存（没有记录时即待确认状态）。 */
@@ -1203,6 +1253,7 @@ public final class MainActivity extends Activity {
         if (!root.hasFocus() || root.isFocused()) scheduleFocusRecovery();
     }
     private void navigate(String target) {
+        if (directEntry != null && !directEntry.page.equals(target)) directEntry = null;
         queryGeneration++;
         if(page.equals("search") && !target.equals("search")) {
             hideKeyboard();
@@ -1819,11 +1870,13 @@ public final class MainActivity extends Activity {
         }
     }
     private void showReturnHint() {
-        toast(page.equals("artist") ? "请先按返回键回到歌手列表" : "请先按返回键回到上一级");
+        if (page.equals("artist") && directEntry != null && directEntry.artist != null) toast("按返回键退出");
+        else toast(page.equals("artist") ? "请先按返回键回到歌手列表" : "请先按返回键回到上一级");
     }
     private void artistSongs(String wanted) {
         if (selectedArtist < 0 || selectedArtist >= ArtistCatalog.NAMES.length) { navigate("recommend"); return; }
-        heading(ArtistCatalog.NAMES[selectedArtist], "按返回键回到歌手列表");
+        heading(ArtistCatalog.NAMES[selectedArtist], directEntry != null && directEntry.artist != null
+                ? "按返回键退出" : "按返回键回到歌手列表");
         ImageView portrait=new ImageView(this);portrait.setScaleType(ImageView.ScaleType.CENTER_CROP);
         portrait.setBackground(shape(0xff30373b,14));portrait.setClipToOutline(true);loadArtistImage(portrait,selectedArtist);
         add(root,portrait,310,225,185,185);
@@ -3285,6 +3338,10 @@ public final class MainActivity extends Activity {
         if (keyCode==KeyEvent.KEYCODE_BACK) {
             if (event.getRepeatCount() > 0) return true;
             if(drawer) closeQueue();
+            else if (directEntry != null && directEntry.page.equals(page)) {
+                if (searchInput != null) hideKeyboard();
+                finish();
+            }
             else if (page.equals("player") && controlsVisible) setPlayerControls(false);
             else if (page.equals("player")) {
                 uiHandler.removeCallbacks(hideControls);
