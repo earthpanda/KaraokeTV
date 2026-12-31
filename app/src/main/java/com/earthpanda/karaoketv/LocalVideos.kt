@@ -484,7 +484,17 @@ internal class LocalVideos(private val host:MainActivity) {
                         val reader=MediaMetadataRetriever()
                         try {
                             reader.setDataSource(host,v.uri)
-                            reader.getScaledFrameAtTime(0,MediaMetadataRetriever.OPTION_CLOSEST_SYNC,w,h)
+                            if (Build.VERSION.SDK_INT >= 27) {
+                                reader.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, w, h)
+                            } else {
+                                val frame = reader.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                    ?: return@withContext null
+                                val ratio = minOf(1f, maxOf(w.toFloat() / frame.width, h.toFloat() / frame.height))
+                                val thumb = Bitmap.createScaledBitmap(frame, (frame.width * ratio).toInt().coerceAtLeast(1),
+                                    (frame.height * ratio).toInt().coerceAtLeast(1), true)
+                                if (thumb !== frame) frame.recycle()
+                                thumb
+                            }
                         } finally {reader.release()}
                     }catch(_:Exception){null}
                 }?:return@launch

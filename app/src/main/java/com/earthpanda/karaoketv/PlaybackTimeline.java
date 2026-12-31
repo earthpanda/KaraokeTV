@@ -9,6 +9,8 @@ import android.view.View;
 import android.widget.SeekBar;
 import java.util.function.LongConsumer;
 
+// This platform-themed view draws its own track and thumb and does not use AppCompat tinting.
+@android.annotation.SuppressLint("AppCompatCustomView")
 final class PlaybackTimeline extends SeekBar {
     private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final LocalVideoPlayer player;
@@ -83,7 +85,7 @@ final class PlaybackTimeline extends SeekBar {
         else {
             preview = -1;
             sync(player.positionMs(),player.durationMs());
-            android.widget.Toast.makeText(getContext(),"当前视频暂时无法定位",0).show();
+            android.widget.Toast.makeText(getContext(),"当前视频暂时无法定位",android.widget.Toast.LENGTH_SHORT).show();
         }
     }
     private final Runnable advance = new Runnable() {
@@ -113,7 +115,7 @@ final class PlaybackTimeline extends SeekBar {
         if (key!=KeyEvent.KEYCODE_DPAD_LEFT && key!=KeyEvent.KEYCODE_DPAD_RIGHT) return super.onKeyDown(key,event);
         if (event.getRepeatCount()!=0 || direction==key) return true;
         if (!player.canSeek()) {
-            android.widget.Toast.makeText(getContext(),"当前视频暂时无法定位",0).show();
+            android.widget.Toast.makeText(getContext(),"当前视频暂时无法定位",android.widget.Toast.LENGTH_SHORT).show();
             return true;
         }
         removeCallbacks(seek);

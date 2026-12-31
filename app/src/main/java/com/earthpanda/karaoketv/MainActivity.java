@@ -75,6 +75,7 @@ public final class MainActivity extends Activity {
     private static final int COVER_COLUMNS = 6;
     private static final int COVER_WIDTH = 225, COVER_HEIGHT = 265, COVER_GAP = 15;
     private static final int COVER_INSET = 10, COVER_IMAGE = COVER_WIDTH - 2 * COVER_INSET;
+    private static final int DISCOVERY_OUTSET = (1524 / COVER_COLUMNS - COVER_IMAGE) / 2;
     private static final int COVER_RADIUS = 10;
     private static final int BG = Color.rgb(17, 17, 25);
     private static final int OK = Color.rgb(166, 227, 181);
@@ -1248,9 +1249,10 @@ public final class MainActivity extends Activity {
                             () -> {
                                 View item = root.findViewWithTag("nav-discover");
                                 if (item != null) item.requestFocus();
-                            }, new DiscoveryStyle(0xffa8dafa, WHITE, MUTED, 0xff20212b, FOCUS_SURFACE,
-                                    COVER_IMAGE, Math.round(COVER_IMAGE * 0.23f), 5, Typeface.DEFAULT));
-                    add(root, discoveryPanel, 335, 0, 1524, 1080);
+                            }, new DiscoveryStyle(FOCUS_ACCENT, WHITE, MUTED, 0xff20212b, FOCUS_SURFACE,
+                                    COVER_IMAGE, Math.round(COVER_IMAGE * 0.23f), COVER_COLUMNS,
+                                    Typeface.DEFAULT, null, DISCOVERY_OUTSET));
+                    add(root, discoveryPanel, 335 - DISCOVERY_OUTSET, 0, 1524 + 2 * DISCOVERY_OUTSET, 1080);
                     break;
                 case "settings": settings(wanted); break;
                 default: home(wanted); break;
@@ -3047,6 +3049,15 @@ public final class MainActivity extends Activity {
             startActivityForResult(select, 1002);
         } catch(Exception error) { toast("设备没有可用的文件选择器"); }
     }
+    private boolean keepReadAccess(Intent data, Uri uri) {
+        if ((data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) == 0) return false;
+        try {
+            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            return true;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request,result,data);
         if (request==LocalVideos.TREE) {
@@ -3058,11 +3069,7 @@ public final class MainActivity extends Activity {
             pendingLyricsSong=null;
             if (song!=null && result==RESULT_OK && data!=null && data.getData()!=null) {
                 Uri uri=data.getData();
-                boolean persisted=true;
-                try {
-                    int flags=data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION;
-                    getContentResolver().takePersistableUriPermission(uri,flags);
-                } catch (RuntimeException error) { persisted=false; }
+                boolean persisted=keepReadAccess(data,uri);
                 SongMedia media=mediaFor(song);
                 media.lyricsRef=uri.toString(); media.lyricsKind=SongMedia.LyricsKind.SIDE_SYNC;
                 media.lyricsStatus=SongMedia.Status.PENDING; media.lyricsNote=""; media.updatedAtMs=System.currentTimeMillis();
@@ -3079,11 +3086,7 @@ public final class MainActivity extends Activity {
         if(result==RESULT_OK && data!=null && data.getData()!=null) {
             Uri uri=data.getData();
             if(song!=null) {
-                boolean persisted = true;
-                try {
-                    int flags=data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION;
-                    getContentResolver().takePersistableUriPermission(uri,flags);
-                } catch(SecurityException error) { persisted = false; }
+                boolean persisted = keepReadAccess(data,uri);
                 SongMedia media = mediaFor(song);
                 media.setLocalDocument(uri.toString());
                 persistMedia(media);
