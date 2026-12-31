@@ -1,6 +1,11 @@
 package com.earthpanda.karaoketv;
 
 import android.app.Activity;
+import com.example.appupdater.DiscoveryCard;
+import com.example.appupdater.DiscoveryPanel;
+import com.example.appupdater.DiscoverySession;
+import com.example.appupdater.DiscoveryStyle;
+import com.example.appupdater.TvUpdates;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
@@ -67,6 +72,10 @@ public final class MainActivity extends Activity {
     private static final int PURPLE = Color.rgb(215, 196, 255);
     private static final int FOCUS_ACCENT = 0xff9ecff2;
     private static final int FOCUS_SURFACE = 0xff34424d;
+    private static final int COVER_COLUMNS = 6;
+    private static final int COVER_WIDTH = 225, COVER_HEIGHT = 265, COVER_GAP = 15;
+    private static final int COVER_INSET = 10, COVER_IMAGE = COVER_WIDTH - 2 * COVER_INSET;
+    private static final int COVER_RADIUS = 10;
     private static final int BG = Color.rgb(17, 17, 25);
     private static final int OK = Color.rgb(166, 227, 181);
     private static final int WARN = Color.rgb(232, 201, 138);
@@ -98,6 +107,9 @@ public final class MainActivity extends Activity {
     private SurfaceView playbackSurface;
     private long exitDeadline;
     private Toast exitPrompt;
+    private DiscoverySession discovery;
+    private TvUpdates updates;
+    private DiscoveryPanel discoveryPanel;
     private float scale = 1f;
     private int insetX, insetY;
     private String page = "home", previous = "home", query = "";
@@ -214,6 +226,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        updates = new TvUpdates(this, "earthpanda/KaraokeTV", BuildConfig.DISCOVERY_ORIGIN);
         getWindow().getDecorView().setSystemUiVisibility(
                 View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
                 View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE |
@@ -545,7 +558,7 @@ public final class MainActivity extends Activity {
                 int count = grid.getAdapter().getItemCount();
                 int position = target >= 0 && target < count ? target : actual;
                 if (position < 0 || position >= count) return false;
-                int columns = grid == artistGrid ? 6 : 1;
+                int columns = grid == artistGrid ? COVER_COLUMNS : 1;
                 int column = position % columns;
                 int next;
                 if (horizontal) {
@@ -855,7 +868,7 @@ public final class MainActivity extends Activity {
         Bitmap cached = artistImages.get(PORTRAITS[index]);
         view.setImageBitmap(cached);
         if (cached != null) return;
-        int side = Math.max(1, pt(205));
+        int side = Math.max(1, pt(COVER_IMAGE));
         imageIo.execute(() -> {
             Bitmap bitmap = artistBitmap(index, side);
             uiHandler.post(() -> {
@@ -864,9 +877,22 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void drawCoverCard(Canvas canvas, Paint paint, int width, int height, boolean focused) {
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(focused ? FOCUS_SURFACE : 0xff1b1e20);
+        canvas.drawRoundRect(0, 0, width, height, pt(12), pt(12), paint);
+        if (focused) {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(pt(2));
+            paint.setColor(FOCUS_ACCENT);
+            canvas.drawRoundRect(pt(1), pt(1), width - pt(1), height - pt(1), pt(12), pt(12), paint);
+            paint.setStyle(Paint.Style.FILL);
+        }
+    }
+
     private final class ArtistCard extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-        private final int side = Math.max(1, pt(205));
+        private final int side = Math.max(1, pt(COVER_IMAGE));
         private volatile int index = -1;
         private android.graphics.BitmapShader portraitShader;
 
@@ -902,20 +928,12 @@ public final class MainActivity extends Activity {
 
         @Override protected void onDraw(Canvas canvas) {
             if (index < 0) return;
-            paint.setColor(isFocused() ? FOCUS_SURFACE : 0xff1b1e20);
-            canvas.drawRoundRect(0, 0, getWidth(), getHeight(), pt(12), pt(12), paint);
-            if (isFocused()) {
-                paint.setStyle(Paint.Style.STROKE);
-                paint.setStrokeWidth(pt(2));
-                paint.setColor(FOCUS_ACCENT);
-                canvas.drawRoundRect(pt(1), pt(1), getWidth()-pt(1), getHeight()-pt(1), pt(12), pt(12), paint);
-                paint.setStyle(Paint.Style.FILL);
-            }
+            drawCoverCard(canvas, paint, getWidth(), getHeight(), isFocused());
             if (portraitShader != null) {
                 canvas.save();
-                canvas.translate(pt(10), pt(10));
+                canvas.translate(pt(COVER_INSET), pt(COVER_INSET));
                 paint.setShader(portraitShader);
-                canvas.drawRoundRect(0, 0, side, side, pt(10), pt(10), paint);
+                canvas.drawRoundRect(0, 0, side, side, pt(COVER_RADIUS), pt(COVER_RADIUS), paint);
                 paint.setShader(null);
                 canvas.restore();
             }
@@ -947,7 +965,7 @@ public final class MainActivity extends Activity {
             }
         }
         @NonNull @Override public Holder onCreateViewHolder(@NonNull android.view.ViewGroup parent,int type) {
-            ArtistCard card=new ArtistCard();card.setLayoutParams(new RecyclerView.LayoutParams(pt(225),pt(265)));return new Holder(card);
+            ArtistCard card=new ArtistCard();card.setLayoutParams(new RecyclerView.LayoutParams(pt(COVER_WIDTH),pt(COVER_HEIGHT)));return new Holder(card);
         }
         @Override public int getItemCount(){return ArtistCatalog.NAMES.length;}
         @Override public void onBindViewHolder(@NonNull Holder holder,int position){
@@ -1142,6 +1160,7 @@ public final class MainActivity extends Activity {
         }
     }
     private void render(String wanted) {
+        discoveryPanel = null;
         localVideos.detach();
         if (!page.equals("home")) resetExitPrompt();
         if (pendingSidebarTab != null) { uiHandler.removeCallbacks(pendingSidebarTab); pendingSidebarTab = null; }
@@ -1164,6 +1183,17 @@ public final class MainActivity extends Activity {
                 case "detail": detail(wanted); break;
                 case "local": add(root,localVideos.create(scale),335,0,1524,1080); break;
                 case "my": my(wanted); break;
+                case "discover":
+                    if (discovery == null) discovery = new DiscoverySession(this, BuildConfig.DISCOVERY_ORIGIN, BuildConfig.DISCOVERY_SIGNERS);
+                    discoveryPanel = new DiscoveryPanel(this, discovery, scale,
+                            () -> {
+                                View item = root.findViewWithTag("nav-discover");
+                                if (item != null) item.requestFocus();
+                            }, new DiscoveryStyle(FOCUS_ACCENT, WHITE, MUTED, 0xff20212b, FOCUS_SURFACE,
+                                    COVER_IMAGE, COVER_RADIUS, COVER_COLUMNS, Typeface.DEFAULT,
+                                    new DiscoveryCard(COVER_WIDTH, COVER_HEIGHT, COVER_GAP, this::drawCoverCard)));
+                    add(root, discoveryPanel, 335, 0, 1524, 1080);
+                    break;
                 case "settings": settings(wanted); break;
                 default: home(wanted); break;
             }
@@ -1195,8 +1225,8 @@ public final class MainActivity extends Activity {
         box(root, 0xff101016, 0, 0, 0, 273, 1080);
         box(root, 0xff23272b, 0, 272, 0, 1, 1080);
         label(root, "♪  唱 点", 35, WHITE, true, 39, 44, 180, 60);
-        String[][] nav = {{"search", "搜索"}, {"home", "唱一唱"}, {"recommend", "推荐"}, {"local", "本地"}, {"my", "我的"}, {"settings", "设置"}};
-        int[] icons = {R.drawable.nav_search, R.drawable.nav_sing, R.drawable.nav_recommend, R.drawable.player_folder, R.drawable.nav_favorite, R.drawable.nav_settings};
+        String[][] nav = {{"search", "搜索"}, {"home", "唱一唱"}, {"recommend", "推荐"}, {"local", "本地"}, {"my", "我的"}, {"discover", "发现"}, {"settings", "设置"}};
+        int[] icons = {R.drawable.nav_search, R.drawable.nav_sing, R.drawable.nav_recommend, R.drawable.player_folder, R.drawable.nav_favorite, R.drawable.nav_discover, R.drawable.nav_settings};
         ColorStateList navColors = new ColorStateList(new int[][]{{android.R.attr.state_focused}, {android.R.attr.state_activated}, {}},
                 new int[]{FOCUS_ACCENT, FOCUS_ACCENT, 0xff969696});
         for (int i=0; i<nav.length; i++) {
@@ -1257,6 +1287,7 @@ public final class MainActivity extends Activity {
             case "artist": if (focusSongGrid(browseGrid)) return; target = browseRetry; break;
             case "local": localVideos.focus(); return;
             case "my": if (focusSongGrid(favoriteGrid)) return; break;
+            case "discover": if (discoveryPanel != null) discoveryPanel.enter(); return;
             case "settings": target = root.findViewWithTag("setting-0"); break;
             case "home":
                 target = root.findViewWithTag("home-search");
@@ -1672,12 +1703,12 @@ public final class MainActivity extends Activity {
         artistGrid=null; browseGrid=null; browseAdapter=null;
         resultsLoading=null; browseRetry=null; browseStatusView=null;
         if (recommendIndex == 1) {
-            VerticalGridView grid = new VerticalGridView(this); artistGrid=grid; grid.setNumColumns(6); grid.setHasFixedSize(true);
+            VerticalGridView grid = new VerticalGridView(this); artistGrid=grid; grid.setNumColumns(COVER_COLUMNS); grid.setHasFixedSize(true);
             artistPreferredColumn = -1;
             grid.setDefaultFocusHighlightEnabled(false);
             grid.setItemAnimator(null);
             grid.getRecycledViewPool().setMaxRecycledViews(0, 18);
-            grid.setHorizontalSpacing(pt(15)); grid.setVerticalSpacing(pt(15)); grid.setItemViewCacheSize(12);
+            grid.setHorizontalSpacing(pt(COVER_GAP)); grid.setVerticalSpacing(pt(COVER_GAP)); grid.setItemViewCacheSize(12);
             grid.setClipChildren(false); grid.setClipToPadding(false); grid.setAdapter(new ArtistAdapter());
             new ListCursor(grid);
             add(recommendPanel,grid,0,15,1550,790);
@@ -2067,11 +2098,12 @@ public final class MainActivity extends Activity {
     }
     private void settings(String wanted) {
         heading("设置", "声音、播放和曲库");
-        String[] rows={micConfigured() ? "手机麦克风        扫码连接" : "手机麦克风        暂未开放", "播放设置        原唱 / 伴唱", "关于", "图片署名"};
+        String[] rows={micConfigured() ? "手机麦克风        扫码连接" : "手机麦克风        暂未开放",
+                "播放设置        原唱 / 伴唱", "关于", "图片署名", "检查更新        当前版本 " + BuildConfig.VERSION_NAME};
         for (int i=0; i<rows.length; i++) {
             final int index = i;
             button(root, rows[i], "setting-"+i, 310, 245+i*105, 1550, 88,
-                0xff25242e, 22, i==0?this::showMic:i==3?this::showArtistCredits:() -> toast("暂不可用"), wanted)
+                0xff25242e, 22, i==0?this::showMic:i==3?this::showArtistCredits:i==4?updates::checkNow:() -> toast("暂不可用"), wanted)
                 .setOnKeyListener((v,key,event) -> {
                     if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
                     if (key == KeyEvent.KEYCODE_DPAD_LEFT) return root.findViewWithTag("nav-settings").requestFocus();
@@ -3221,13 +3253,14 @@ public final class MainActivity extends Activity {
                     sidebarActivateTarget = null; sidebarActivateDownTime = -1L;
                     if (selected != null && !event.isCanceled()) {
                         if (!page.equals(selected)) navigate(selected);
-                        else if (selected.equals("search")) focusPageContent();
+                        else if (selected.equals("search") || selected.equals("discover")) focusPageContent();
                     }
                     return true;
                 }
             }
             if (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN) {
                 if (event.getAction() == KeyEvent.ACTION_DOWN && target != null) {
+                    if (discoveryPanel != null) discoveryPanel.cancelEntry();
                     cancelSidebarTab(); sidebarMoveDownTime = event.getDownTime();
                 }
                 boolean handled = super.dispatchKeyEvent(event);
@@ -3242,6 +3275,10 @@ public final class MainActivity extends Activity {
     }
     @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode==KeyEvent.KEYCODE_MENU) {
+            if (!drawer && discoveryPanel != null && discoveryPanel.hasFocus()) {
+                if (event.getRepeatCount()==0) discoveryPanel.manage();
+                return true;
+            }
             if (event.getRepeatCount()==0) { if(drawer)closeQueue();else openQueue(); }
             return true;
         }
@@ -3253,6 +3290,10 @@ public final class MainActivity extends Activity {
                 uiHandler.removeCallbacks(hideControls);
                 page="home";
                 render("home-video");
+            }
+            else if (discoveryPanel != null && discoveryPanel.hasFocus()) {
+                discoveryPanel.cancelEntry();
+                root.findViewWithTag("nav-discover").requestFocus();
             }
             else if(page.equals("local") && localVideos.back()) return true;
             else if(page.equals("artist")){
@@ -3300,8 +3341,13 @@ public final class MainActivity extends Activity {
             pendingRecommendTab = pendingSearchTab = null;
         }
     }
+    @Override protected void onResume() {
+        super.onResume();
+        if (discovery != null) discovery.refreshInstalled();
+    }
     @Override protected void onStart() {
         super.onStart();
+        updates.onStart();
         activityStarted=true;
         keepScreenOnForPlayback(localPlayer.isPlaying() || localPlayer.isPreparing());
         if (homeMics != null && micSession == null && !pairingStopped) startMic();
@@ -3309,6 +3355,7 @@ public final class MainActivity extends Activity {
         else if (browseGrid != null && browseNeedsNextPage) loadBrowsePage();
     }
     @Override protected void onStop() {
+        updates.onStop();
         activityStarted=false;
         keepScreenOnForPlayback(false);
         cancelSidebarTab();
@@ -3324,6 +3371,8 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         uiHandler.removeCallbacksAndMessages(null);
         mediaGeneration++;
+        if (discovery != null) discovery.close();
+        updates.close();
         localVideos.destroy();
         localPlayer.close();
         io.shutdown();

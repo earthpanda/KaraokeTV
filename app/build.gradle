@@ -14,13 +14,43 @@ if (micOrigin) {
     micOrigin = micOrigin.replaceFirst(':443$', '')
 }
 
+def localConfig = new Properties()
+def localFile = rootProject.file('local.properties')
+if (localFile.isFile()) localFile.withInputStream { localConfig.load(it) }
+def discoveryOrigin = providers.gradleProperty('tvDistributionUrl')
+        .orElse(localConfig.getProperty('tvDistributionUrl', '')).get().trim().replaceFirst('/$', '')
+def discoverySigners = providers.gradleProperty('tvDistributionSigners')
+        .orElse(localConfig.getProperty('tvDistributionSigners', '')).get().trim()
+def debugSigners = providers.gradleProperty('tvTestSigners').orElse(localConfig.getProperty('tvTestSigners', discoverySigners)).get()
+if (discoveryOrigin && !(discoveryOrigin ==~ /https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?/)) {
+    throw new GradleException('Invalid distribution origin')
+}
+[discoverySigners, debugSigners].each { value ->
+    if (value && !value.split(',').every { it ==~ /[0-9A-Fa-f]{64}/ }) {
+        throw new GradleException('Invalid signing certificate digest')
+    }
+}
+def testPort = providers.gradleProperty('tvLocalPort').orElse(localConfig.getProperty('tvLocalPort','0')).get().toInteger()
+if (testPort < 0 || testPort > 65535) throw new GradleException('Invalid local port')
+
 android {
+    buildFeatures { buildConfig true }
+    buildTypes {
+        debug {
+            if (testPort && !discoveryOrigin) {
+                buildConfigField 'String', 'DISCOVERY_ORIGIN', "\"http://127.0.0.1:${testPort}\""
+                buildConfigField 'String', 'DISCOVERY_SIGNERS', "\"${debugSigners}\""
+            }
+        }
+    }
     namespace 'com.earthpanda.karaoketv'
     compileSdk 35
     defaultConfig {
         applicationId 'com.earthpanda.karaoketv'
         minSdk 26
         targetSdk 33
+        buildConfigField 'String', 'DISCOVERY_ORIGIN', "\"${discoveryOrigin}\""
+        buildConfigField 'String', 'DISCOVERY_SIGNERS', "\"${discoverySigners}\""
         versionCode 1
         versionName '0.2-preview'
         resValue 'string', 'mic_origin', micOrigin
@@ -35,6 +65,7 @@ android {
     packaging.resources.pickFirsts += 'META-INF/LICENSE.md'
 }
 dependencies {
+    implementation project(':app-updater')
     implementation 'com.ai.media:playback-android:0.1.3'
     implementation 'androidx.leanback:leanback:1.2.0'
     implementation 'com.google.zxing:core:3.5.4'

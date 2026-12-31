@@ -1,4 +1,12 @@
 plugins {
+    id 'com.android.library' version '8.13.2' apply false
     id 'com.android.application' version '8.13.2' apply false
     id 'org.jetbrains.kotlin.android' version '2.3.10' apply false
+}
+
+// Separate build outputs when the module sources are shared by multiple projects.
+project(':app-updater') {
+    if (projectDir.parentFile != rootProject.projectDir) {
+        layout.buildDirectory.set(rootProject.layout.buildDirectory.dir('app-updater'))
+    }
 }
